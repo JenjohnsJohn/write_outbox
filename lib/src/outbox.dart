@@ -1,0 +1,214 @@
+import 'dart:math' as math;
+
+import 'backoff.dart';
+import 'outbox_entry.dart';
+import 'outbox_store.dart';
+import 'send_result.dart';
+
+/// Queues writes and delivers them when the backend can be reached.
+///
+/// ```dart
+/// final outbox = Outbox(store: InMemoryOutboxStore(), send: sendToBackend);
+/// await outbox.add('booking.create', {'serviceId': 'wash', 'start': start});
+/// final report = await outbox.flush();
+/// ```
+///
+/// The outbox does not watch the network itself. Call [flush] when it makes
+/// sense for the app: at start-up, when the connection comes back, after
+/// [add], and at the time [nextDue] returns.
+final class Outbox {
+  /// Creates an outbox on top of [store] that delivers with [send].
+  ///
+  /// A write is dropped after [maxAttempts] failed attempts. [now] and
+  /// [random] exist so tests can control time and jitter.
+  Outbox({
+    required OutboxStore store,
+    required OutboxSender send,
+    this.backoff = const Backoff(),
+    this.maxAttempts = 8,
+    DateTime Function() now = DateTime.now,
+    math.Random? random,
+  }) : _store = store,
+       _send = send,
+       _now = now,
+       _random = random ?? math.Random() {
+    if (maxAttempts < 1) {
+      throw RangeError.range(maxAttempts, 1, null, 'maxAttempts');
+    }
+  }
+
+  /// How long a write waits after each failed attempt.
+  final Backoff backoff;
+
+  /// A write is dropped once this many attempts have failed.
+  final int maxAttempts;
+
+  final OutboxStore _store;
+  final OutboxSender _send;
+  final DateTime Function() _now;
+  final math.Random _random;
+
+  Future<FlushReport>? _running;
+  int _idCounter = 0;
+
+  /// Saves a write for delivery and returns its entry.
+  ///
+  /// Writes in the same [lane] are delivered in the order they were added,
+  /// and a write that has to wait holds back the later ones in its lane.
+  /// Use one lane per thing whose writes depend on each other (for example
+  /// `booking:42`), so a failing write does not hold up unrelated ones.
+  ///
+  /// Pass [id] when the app already has an identifier for the write;
+  /// adding the same id again replaces the earlier entry.
+  Future<OutboxEntry> add(
+    String type,
+    Map<String, Object?> payload, {
+    String lane = OutboxEntry.defaultLane,
+    String? id,
+  }) async {
+    final entry = OutboxEntry(
+      id: id ?? _newId(),
+      type: type,
+      payload: Map.unmodifiable(payload),
+      createdAt: _now().toUtc(),
+      lane: lane,
+    );
+    await _store.put(entry);
+    return entry;
+  }
+
+  /// The writes that are still waiting, oldest first.
+  Future<List<OutboxEntry>> pending() => _store.loadAll();
+
+  /// The earliest time at which [flush] has something to send, or `null`
+  /// when the outbox is empty. A time that is not in the future means "now".
+  Future<DateTime?> nextDue() async {
+    final seenLanes = <String>{};
+    DateTime? earliest;
+    for (final entry in await _store.loadAll()) {
+      // Only the first entry of a lane can be sent next.
+      if (!seenLanes.add(entry.lane)) continue;
+      final due = entry.nextAttemptAt ?? _now().toUtc();
+      if (earliest == null || due.isBefore(earliest)) earliest = due;
+    }
+    return earliest;
+  }
+
+  /// Tries to deliver every write that is due and reports what happened.
+  ///
+  /// Calling this while a flush is running returns that flush instead of
+  /// starting a second one, so no write is ever sent twice in parallel.
+  /// Writes added during a flush are picked up by the next one.
+  Future<FlushReport> flush() =>
+      _running ??= _flush().whenComplete(() => _running = null);
+
+  Future<FlushReport> _flush() async {
+    final sent = <OutboxEntry>[];
+    final dropped = <DroppedEntry>[];
+    final waitingLanes = <String>{};
+    var waiting = 0;
+
+    for (final entry in await _store.loadAll()) {
+      if (waitingLanes.contains(entry.lane)) {
+        waiting++;
+        continue;
+      }
+      final due = entry.nextAttemptAt;
+      if (due != null && due.isAfter(_now())) {
+        waitingLanes.add(entry.lane);
+        waiting++;
+        continue;
+      }
+
+      switch (await _attempt(entry)) {
+        case SendDone():
+          await _store.remove(entry.id);
+          sent.add(entry);
+        case SendDiscard(:final reason):
+          await _store.remove(entry.id);
+          dropped.add(DroppedEntry(entry, reason));
+        case SendRetry(:final reason):
+          final attempts = entry.attempts + 1;
+          if (attempts >= maxAttempts) {
+            await _store.remove(entry.id);
+            dropped.add(
+              DroppedEntry(
+                entry,
+                'Gave up after $attempts attempts'
+                '${reason == null ? '' : ': $reason'}',
+              ),
+            );
+          } else {
+            final wait = backoff.delayFor(attempts, random: _random);
+            await _store.put(
+              entry.afterFailedAttempt(
+                nextAttemptAt: _now().toUtc().add(wait),
+                error: reason,
+              ),
+            );
+            waitingLanes.add(entry.lane);
+            waiting++;
+          }
+      }
+    }
+
+    return FlushReport(sent: sent, dropped: dropped, waiting: waiting);
+  }
+
+  Future<SendResult> _attempt(OutboxEntry entry) async {
+    try {
+      return await _send(entry);
+    } catch (error) {
+      // A sender that throws (no connection, timeout, a bug) must not stop
+      // the flush or lose the write: it is an attempt that failed.
+      return SendResult.retry('$error');
+    }
+  }
+
+  String _newId() {
+    final time = _now().microsecondsSinceEpoch.toRadixString(36);
+    final count = (_idCounter++).toRadixString(36);
+    final noise = _random.nextInt(1 << 32).toRadixString(36);
+    return '$time-$count-$noise';
+  }
+}
+
+/// What one call to [Outbox.flush] did.
+final class FlushReport {
+  /// Creates a report.
+  const FlushReport({
+    required this.sent,
+    required this.dropped,
+    required this.waiting,
+  });
+
+  /// The writes the backend accepted.
+  final List<OutboxEntry> sent;
+
+  /// The writes that were removed without being delivered. Show these to
+  /// the user or log them - the outbox no longer has them.
+  final List<DroppedEntry> dropped;
+
+  /// How many writes are still in the outbox.
+  final int waiting;
+
+  /// Whether nothing is left to deliver.
+  bool get isDrained => waiting == 0;
+
+  @override
+  String toString() =>
+      'FlushReport(sent: ${sent.length}, dropped: ${dropped.length}, '
+      'waiting: $waiting)';
+}
+
+/// A write that left the outbox without being delivered, and why.
+final class DroppedEntry {
+  /// Creates a dropped entry.
+  const DroppedEntry(this.entry, this.reason);
+
+  /// The write as it was before the last attempt.
+  final OutboxEntry entry;
+
+  /// Why it was dropped.
+  final String reason;
+}
