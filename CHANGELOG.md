@@ -1,3 +1,11 @@
+## 0.2.0
+
+- `FileOutboxStore`: a store that keeps the entries in one file (one JSON
+  object per line), so queued writes survive a restart. Saves are
+  all-or-nothing (temporary file, then rename) and run one after the other.
+  Import `package:write_outbox/file_outbox_store.dart`; it needs `dart:io`.
+- A file that cannot be read is reported and left as it is.
+
 ## 0.1.0
 
 - First version: `Outbox` with `add`, `flush`, `pending` and `nextDue`.

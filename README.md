@@ -8,9 +8,10 @@ once; the outbox delivers it to the backend when that is possible - in order,
 with retry and backoff, and with a clear report of what was sent and what was
 dropped.
 
-Pure Dart, no dependencies, works on every platform Dart runs on.
+Pure Dart, no dependencies. The core works on every platform Dart runs on;
+the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.1.0, not on pub.dev yet. The API may still change.
+> Status: 0.2.0, not on pub.dev yet. The API may still change.
 
 ## What it does
 
@@ -24,8 +25,9 @@ Pure Dart, no dependencies, works on every platform Dart runs on.
   for the app.
 - **No silent loss.** A write leaves the outbox only when it was delivered or
   when it is handed back in the flush report with the reason.
-- **Bring your own storage.** One small interface, three methods. An
-  in-memory store is included.
+- **Storage is an interface.** Three methods. Included: an in-memory store
+  and a file store that survives restarts; anything else (SQLite, a key-value
+  box) is a few lines.
 
 ## Usage
 
@@ -33,7 +35,7 @@ Pure Dart, no dependencies, works on every platform Dart runs on.
 import 'package:write_outbox/write_outbox.dart';
 
 final outbox = Outbox(
-  store: InMemoryOutboxStore(), // use a persistent store in a real app
+  store: InMemoryOutboxStore(), // or FileOutboxStore, see below
   send: (entry) async {
     final response = await api.post(
       '/${entry.type}',
@@ -96,8 +98,35 @@ first-in-first-out queue.
 
 ### A persistent store
 
-Implement `OutboxStore` on top of the storage the app already has. Entries
-convert to and from JSON:
+`FileOutboxStore` keeps the entries in one file, so writes that were queued
+before the app was closed go out after the next start:
+
+```dart
+import 'dart:io';
+
+import 'package:write_outbox/file_outbox_store.dart';
+import 'package:write_outbox/write_outbox.dart';
+
+final outbox = Outbox(
+  // In a Flutter app: a file in getApplicationSupportDirectory().
+  store: FileOutboxStore(File('${directory.path}/outbox.jsonl')),
+  send: sendToBackend,
+);
+```
+
+The file holds one JSON object per line. Every change writes the list to a
+temporary file and renames it over the old one, so a crash in the middle of a
+write leaves the old list or the new one, never half a line. A file that
+cannot be read is reported as a `FormatException` and left untouched - it is
+not treated as an empty outbox.
+
+It lives in its own library because it imports `dart:io`; the main library
+stays usable on the web.
+
+### Your own store
+
+To keep the entries somewhere else, implement `OutboxStore` on top of the
+storage the app already has. Entries convert to and from JSON:
 
 ```dart
 final class PrefsOutboxStore implements OutboxStore {
@@ -133,7 +162,8 @@ final class PrefsOutboxStore implements OutboxStore {
 
 The two rules a store has to keep: `loadAll` returns entries in the order
 they were first saved, and `put` with a known id replaces the entry without
-moving it.
+moving it. `add` can be called while a flush runs, so a store whose `put` and
+`remove` read, change and write back should not let two of them interleave.
 
 ## Design decisions
 
@@ -152,15 +182,21 @@ moving it.
   forever; deleting it quietly would lose user data without a trace.
 - **Time and randomness are injected.** `now` and `random` are constructor
   parameters, so the tests check exact retry instants without waiting.
+- **The file store rewrites the whole file.** Appending would be cheaper, but
+  an outbox also replaces and removes entries, and a half-written line after
+  a crash would need a recovery rule. Write-to-temporary-then-rename gives
+  all-or-nothing with no recovery code, and the list is short by nature.
 - **No connectivity plugin, no timers.** "Online" according to the OS does not
   mean the backend is reachable, and background execution differs per
   platform. The package stays pure Dart and leaves the trigger to the app.
 
 ## Limits
 
-- One `Outbox` per store. Two isolates flushing the same store at the same
-  time can send a write twice (the idempotency key covers that case).
-- Payloads should be JSON-encodable; the in-memory store does not check.
+- One `Outbox` per store, and one `FileOutboxStore` per file. Two isolates
+  flushing the same store at the same time can send a write twice (the
+  idempotency key covers that case).
+- Payloads should be JSON-encodable; the in-memory store does not check,
+  the file store fails on `put` when one is not.
 - A flush sends one write at a time. That keeps ordering simple and is fine
   for the handful of writes a phone collects while offline.
 
