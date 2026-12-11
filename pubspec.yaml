@@ -2,7 +2,7 @@ name: write_outbox
 description: >-
   A small outbox for offline-first apps: queue writes while the device is
   offline and deliver them later, in order, with retry and backoff.
-version: 0.1.0
+version: 0.2.0
 repository: https://github.com/JenjohnsJohn/write_outbox
 issue_tracker: https://github.com/JenjohnsJohn/write_outbox/issues
 topics:
