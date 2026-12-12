@@ -1,3 +1,10 @@
+## 0.2.1
+
+- Fix: a write that was replaced (`add` with the same `id`) while a flush was
+  sending the earlier version could be lost - the flush removed it, or put
+  the old payload back, once the request had finished. The newer write now
+  stays in the outbox and goes out with the next flush.
+
 ## 0.2.0
 
 - `FileOutboxStore`: a store that keeps the entries in one file (one JSON
