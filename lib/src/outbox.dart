@@ -51,6 +51,11 @@ final class Outbox {
   Future<FlushReport>? _running;
   int _idCounter = 0;
 
+  // The id of the write a flush is sending right now, and whether [add]
+  // replaced that write while the request was on its way.
+  String? _sendingId;
+  bool _replacedWhileSending = false;
+
   /// Saves a write for delivery and returns its entry.
   ///
   /// Writes in the same [lane] are delivered in the order they were added,
@@ -60,6 +65,12 @@ final class Outbox {
   ///
   /// Pass [id] when the app already has an identifier for the write;
   /// adding the same id again replaces the earlier entry.
+  ///
+  /// When the earlier entry is being sent at that moment, the new one stays
+  /// in the outbox whatever the answer to that request is, and the next
+  /// [flush] sends it. The backend can then see the same id twice with
+  /// different payloads; give the newer write its own id (and the same
+  /// [lane]) when the backend treats a repeated id as a duplicate.
   Future<OutboxEntry> add(
     String type,
     Map<String, Object?> payload, {
@@ -73,6 +84,10 @@ final class Outbox {
       createdAt: _now().toUtc(),
       lane: lane,
     );
+    // Set before the store is called: the answer to the request may arrive
+    // while the store is still saving, and the flush must not remove or
+    // overwrite the entry that is being saved here.
+    if (entry.id == _sendingId) _replacedWhileSending = true;
     await _store.put(entry);
     return entry;
   }
@@ -98,7 +113,8 @@ final class Outbox {
   ///
   /// Calling this while a flush is running returns that flush instead of
   /// starting a second one, so no write is ever sent twice in parallel.
-  /// Writes added during a flush are picked up by the next one.
+  /// Writes added during a flush are picked up by the next one, and so is
+  /// a write that was replaced while it was being sent.
   Future<FlushReport> flush() =>
       _running ??= _flush().whenComplete(() => _running = null);
 
@@ -120,7 +136,20 @@ final class Outbox {
         continue;
       }
 
-      switch (await _attempt(entry)) {
+      _sendingId = entry.id;
+      _replacedWhileSending = false;
+      final result = await _attempt(entry);
+      _sendingId = null;
+      if (_replacedWhileSending) {
+        // The app replaced this write while it was on its way. The result
+        // belongs to the old version; the new one has not been sent, so it
+        // stays, is due at once and keeps its place in the lane.
+        waitingLanes.add(entry.lane);
+        waiting++;
+        continue;
+      }
+
+      switch (result) {
         case SendDone():
           await _store.remove(entry.id);
           sent.add(entry);

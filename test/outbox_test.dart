@@ -289,6 +289,204 @@ void main() {
       expect(report.sent.single.type, 'first');
       expect((await outbox.pending()).single.type, 'added-meanwhile');
     });
+
+    group('when a write is replaced while it is being sent', () {
+      // Sends the first request, replaces the write while that request is
+      // on its way, and answers the first request with [result].
+      Future<(Outbox, FlushReport)> replaceDuringSend(SendResult result) async {
+        late Outbox outbox;
+        var replaced = false;
+        outbox = outboxWith((_) async {
+          if (!replaced) {
+            replaced = true;
+            await outbox.add('profile.update', {'name': 'B'}, id: 'profile');
+            return result;
+          }
+          return const SendResult.done();
+        });
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+
+        return (outbox, await outbox.flush());
+      }
+
+      test('keeps the newer write when the older one was delivered', () async {
+        final (outbox, report) = await replaceDuringSend(
+          const SendResult.done(),
+        );
+
+        expect(report.sent, isEmpty);
+        expect(report.waiting, 1);
+        expect((await outbox.pending()).single.payload, {'name': 'B'});
+      });
+
+      test('keeps the newer write when the older one was refused', () async {
+        final (outbox, report) = await replaceDuringSend(
+          const SendResult.discard('Name is taken'),
+        );
+
+        expect(report.dropped, isEmpty);
+        expect(report.waiting, 1);
+        expect((await outbox.pending()).single.payload, {'name': 'B'});
+      });
+
+      test('keeps the newer write when the older one has to wait', () async {
+        final (outbox, report) = await replaceDuringSend(
+          const SendResult.retry('HTTP 503'),
+        );
+
+        final entry = (await outbox.pending()).single;
+        expect(report.waiting, 1);
+        expect(entry.payload, {'name': 'B'});
+        expect(entry.attempts, 0);
+        expect(entry.nextAttemptAt, isNull);
+      });
+
+      test('keeps the newer write when the older one ran out of '
+          'attempts', () async {
+        late Outbox outbox;
+        outbox = outboxWith((_) async {
+          await outbox.add('profile.update', {'name': 'B'}, id: 'profile');
+          return const SendResult.retry();
+        }, maxAttempts: 1);
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+
+        final report = await outbox.flush();
+
+        expect(report.dropped, isEmpty);
+        expect((await outbox.pending()).single.payload, {'name': 'B'});
+      });
+
+      test('keeps the newer write when the store is still saving it as '
+          'the answer arrives', () async {
+        final slowStore = _SlowPutStore(store);
+        late Outbox outbox;
+        late Future<OutboxEntry> replacing;
+        outbox = Outbox(
+          store: slowStore,
+          send: (_) async {
+            // Not awaited: the request finishes before the store has saved.
+            replacing = outbox.add('profile.update', {'name': 'B'}, id: 'p');
+            return const SendResult.done();
+          },
+          now: () => now,
+        );
+        await outbox.add('profile.update', {'name': 'A'}, id: 'p');
+        slowStore.gate = Completer<void>();
+
+        final flushing = outbox.flush();
+        await pumpEventQueue();
+        slowStore.gate!.complete();
+        final report = await flushing;
+        await replacing;
+
+        expect(report.sent, isEmpty);
+        expect((await outbox.pending()).single.payload, {'name': 'B'});
+      });
+
+      test('sends the newer write with the next flush', () async {
+        final (outbox, _) = await replaceDuringSend(const SendResult.done());
+
+        final report = await outbox.flush();
+
+        expect(report.sent.single.payload, {'name': 'B'});
+        expect(report.isDrained, isTrue);
+        expect(await outbox.pending(), isEmpty);
+        expect(await outbox.nextDue(), isNull);
+      });
+
+      test('is due at once', () async {
+        final (outbox, _) = await replaceDuringSend(
+          const SendResult.retry('HTTP 503'),
+        );
+
+        expect(await outbox.nextDue(), start);
+      });
+
+      test('holds back the later writes in its lane', () async {
+        late Outbox outbox;
+        var replaced = false;
+        outbox = outboxWith((_) async {
+          if (!replaced) {
+            replaced = true;
+            await outbox.add('profile.update', {'name': 'B'}, id: 'profile');
+          }
+          return const SendResult.done();
+        });
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+        await outbox.add('profile.photo', const {});
+
+        final first = await outbox.flush();
+        final second = await outbox.flush();
+
+        expect(first.sent, isEmpty);
+        expect(first.waiting, 2);
+        expect(second.sent.map((entry) => entry.type), [
+          'profile.update',
+          'profile.photo',
+        ]);
+        expect(second.sent.first.payload, {'name': 'B'});
+      });
+
+      test('does not hold back other lanes', () async {
+        late Outbox outbox;
+        var replaced = false;
+        outbox = outboxWith((_) async {
+          if (!replaced) {
+            replaced = true;
+            await outbox.add(
+              'profile.update',
+              {'name': 'B'},
+              id: 'profile',
+              lane: 'profile',
+            );
+          }
+          return const SendResult.done();
+        });
+        await outbox.add(
+          'profile.update',
+          {'name': 'A'},
+          id: 'profile',
+          lane: 'profile',
+        );
+        await outbox.add('booking.create', const {}, lane: 'booking:42');
+
+        final report = await outbox.flush();
+
+        expect(report.sent.single.type, 'booking.create');
+        expect(report.waiting, 1);
+      });
+
+      test('still removes a write that was replaced before it was '
+          'sent', () async {
+        final outbox = outboxWith((_) => const SendResult.done());
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+        await outbox.add('profile.update', {'name': 'B'}, id: 'profile');
+
+        final report = await outbox.flush();
+
+        expect(report.sent.single.payload, {'name': 'B'});
+        expect(await outbox.pending(), isEmpty);
+      });
+
+      test('still removes a write when another one was added '
+          'meanwhile', () async {
+        late Outbox outbox;
+        var added = false;
+        outbox = outboxWith((_) async {
+          if (!added) {
+            added = true;
+            await outbox.add('profile.update', {'name': 'B'}, id: 'other');
+          }
+          return const SendResult.done();
+        });
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+
+        final report = await outbox.flush();
+
+        expect(report.sent.single.id, 'profile');
+        expect((await outbox.pending()).single.id, 'other');
+      });
+    });
   });
 
   group('nextDue', () {
@@ -337,4 +535,27 @@ void main() {
       throwsRangeError,
     );
   });
+}
+
+/// A store whose `put` waits for [gate] before it saves, like a store that
+/// is busy writing to disk.
+final class _SlowPutStore implements OutboxStore {
+  _SlowPutStore(this._inner);
+
+  final OutboxStore _inner;
+
+  /// While set, every `put` waits until this completes.
+  Completer<void>? gate;
+
+  @override
+  Future<List<OutboxEntry>> loadAll() => _inner.loadAll();
+
+  @override
+  Future<void> put(OutboxEntry entry) async {
+    await gate?.future;
+    await _inner.put(entry);
+  }
+
+  @override
+  Future<void> remove(String id) => _inner.remove(id);
 }

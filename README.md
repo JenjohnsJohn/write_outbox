@@ -11,7 +11,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.2.0, not on pub.dev yet. The API may still change.
+> Status: 0.2.1, not on pub.dev yet. The API may still change.
 
 ## What it does
 
@@ -95,6 +95,21 @@ If creating booking 42 has to wait, the reschedule waits behind it - sending
 it first would fail. The profile update is in another lane and goes out.
 Without a lane, every write shares one lane and the outbox is a plain
 first-in-first-out queue.
+
+### Replacing a write
+
+```dart
+await outbox.add('profile', {'name': 'Jen'}, id: 'profile');
+await outbox.add('profile', {'name': 'Jen J.'}, id: 'profile'); // replaces it
+```
+
+Adding a write with an `id` that is still in the outbox replaces the earlier
+one, so only the latest state is sent. This also holds while a flush is
+sending the earlier one: the newer write stays in the outbox whatever the
+answer to that request is, and goes out with the next flush. In that case the
+backend can see the id twice with different payloads - if it treats a
+repeated id as a duplicate, give the newer write its own id and the same
+lane instead.
 
 ### A persistent store
 
