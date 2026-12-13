@@ -11,7 +11,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.2.1, not on pub.dev yet. The API may still change.
+> Status: 0.3.0, not on pub.dev yet. The API may still change.
 
 ## What it does
 
@@ -23,8 +23,9 @@ the optional file store needs `dart:io` (everything except the web).
 - **Three outcomes per attempt.** Done, try again later, or never going to
   work - the sender decides, because only it knows what a 409 or a 422 means
   for the app.
-- **No silent loss.** A write leaves the outbox only when it was delivered or
-  when it is handed back in the flush report with the reason.
+- **No silent loss.** A write leaves the outbox only when it was delivered,
+  when it is handed back in the flush report with the reason, or when the app
+  takes it back itself.
 - **Storage is an interface.** Three methods. Included: an in-memory store
   and a file store that survives restarts; anything else (SQLite, a key-value
   box) is a few lines.
@@ -110,6 +111,25 @@ answer to that request is, and goes out with the next flush. In that case the
 backend can see the id twice with different payloads - if it treats a
 repeated id as a duplicate, give the newer write its own id and the same
 lane instead.
+
+### Taking a write back
+
+```dart
+final entry = await outbox.add('booking.create', booking, lane: 'booking:42');
+// The user cancels before the app was online again.
+final wasWaiting = await outbox.remove(entry.id);
+```
+
+`remove` takes a write out of the outbox without sending it and returns
+whether it was still waiting. Later writes in its lane are no longer held
+back by it.
+
+A request that is already on its way cannot be called back. If the write is
+being sent at that moment, it is removed and not tried again, but the backend
+may still receive it - the running flush then lists it under `sent` (or
+`dropped`) as usual, and the app can follow up, for example with a cancel
+request. `false` means the write was no longer in the outbox, so it has been
+delivered or dropped before.
 
 ### A persistent store
 

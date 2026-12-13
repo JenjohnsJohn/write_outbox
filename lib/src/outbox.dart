@@ -13,6 +13,8 @@ import 'send_result.dart';
 /// final report = await outbox.flush();
 /// ```
 ///
+/// [remove] takes a write back before it was delivered.
+///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
 /// [add], and at the time [nextDue] returns.
@@ -51,10 +53,12 @@ final class Outbox {
   Future<FlushReport>? _running;
   int _idCounter = 0;
 
-  // The id of the write a flush is sending right now, and whether [add]
-  // replaced that write while the request was on its way.
+  // The id of the write a flush is sending right now, and what the app did
+  // to that write while the request was on its way: [add] replaced it or
+  // [remove] took it back. The later of the two counts.
   String? _sendingId;
   bool _replacedWhileSending = false;
+  bool _removedWhileSending = false;
 
   /// Saves a write for delivery and returns its entry.
   ///
@@ -87,9 +91,37 @@ final class Outbox {
     // Set before the store is called: the answer to the request may arrive
     // while the store is still saving, and the flush must not remove or
     // overwrite the entry that is being saved here.
-    if (entry.id == _sendingId) _replacedWhileSending = true;
+    if (entry.id == _sendingId) {
+      _replacedWhileSending = true;
+      _removedWhileSending = false;
+    }
     await _store.put(entry);
     return entry;
+  }
+
+  /// Takes the write with [id] out of the outbox without sending it, and
+  /// returns whether it was still waiting.
+  ///
+  /// Use this when the user undoes something before it was delivered, for
+  /// example cancels a booking that was made offline. Later writes in the
+  /// same lane are no longer held back by it.
+  ///
+  /// A request that is already on its way cannot be called back. When the
+  /// write is being sent at that moment, it is removed and will not be
+  /// tried again, but the backend may still receive it; the [flush] that is
+  /// running then lists it under [FlushReport.sent] or
+  /// [FlushReport.dropped] as usual. A failed attempt is not reported,
+  /// because the app has already taken the write back.
+  Future<bool> remove(String id) async {
+    // Set before the store is called, for the same reason as in [add]: the
+    // flush must not put the write back while it is being removed here.
+    if (id == _sendingId) {
+      _removedWhileSending = true;
+      _replacedWhileSending = false;
+    }
+    final waiting = (await _store.loadAll()).any((entry) => entry.id == id);
+    if (waiting) await _store.remove(id);
+    return waiting;
   }
 
   /// The writes that are still waiting, oldest first.
@@ -114,7 +146,8 @@ final class Outbox {
   /// Calling this while a flush is running returns that flush instead of
   /// starting a second one, so no write is ever sent twice in parallel.
   /// Writes added during a flush are picked up by the next one, and so is
-  /// a write that was replaced while it was being sent.
+  /// a write that was replaced while it was being sent. A write that was
+  /// taken back with [remove] during its request is not tried again.
   Future<FlushReport> flush() =>
       _running ??= _flush().whenComplete(() => _running = null);
 
@@ -138,6 +171,7 @@ final class Outbox {
 
       _sendingId = entry.id;
       _replacedWhileSending = false;
+      _removedWhileSending = false;
       final result = await _attempt(entry);
       _sendingId = null;
       if (_replacedWhileSending) {
@@ -146,6 +180,13 @@ final class Outbox {
         // stays, is due at once and keeps its place in the lane.
         waitingLanes.add(entry.lane);
         waiting++;
+        continue;
+      }
+
+      if (_removedWhileSending && result is SendRetry) {
+        // The app took this write back while it was on its way and the
+        // attempt failed: there is nothing to try again and nothing that
+        // holds back the rest of the lane.
         continue;
       }
 

@@ -1,3 +1,11 @@
+## 0.3.0
+
+- `Outbox.remove(id)`: takes a write out of the outbox before it was
+  delivered (the user undoes something that was done offline) and returns
+  whether it was still waiting. The rest of its lane is no longer held back.
+- A write that is removed while a flush is sending it is not put back or
+  tried again when that attempt fails.
+
 ## 0.2.1
 
 - Fix: a write that was replaced (`add` with the same `id`) while a flush was

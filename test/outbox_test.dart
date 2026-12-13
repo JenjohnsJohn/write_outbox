@@ -489,6 +489,195 @@ void main() {
     });
   });
 
+  group('remove', () {
+    test('takes a waiting write out of the outbox', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      await outbox.add('booking.create', const {}, id: 'a');
+      await outbox.add('booking.create', const {}, id: 'b');
+
+      expect(await outbox.remove('a'), isTrue);
+
+      expect((await outbox.pending()).single.id, 'b');
+      final report = await outbox.flush();
+      expect(report.sent.single.id, 'b');
+      expect(requests, hasLength(1));
+    });
+
+    test('says so when there is no such write', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      await outbox.add('booking.create', const {}, id: 'a');
+
+      expect(await outbox.remove('missing'), isFalse);
+      expect(await outbox.pending(), hasLength(1));
+    });
+
+    test('says so when the write was already delivered', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      await outbox.add('booking.create', const {}, id: 'a');
+      await outbox.flush();
+
+      expect(await outbox.remove('a'), isFalse);
+    });
+
+    test('lets the rest of the lane go out', () async {
+      var online = false;
+      final outbox = outboxWith(
+        (_) => online
+            ? const SendResult.done()
+            : const SendResult.retry('offline'),
+      );
+      await outbox.add('booking.create', const {}, id: 'create', lane: 'b:1');
+      await outbox.add('booking.note', const {}, id: 'note', lane: 'b:1');
+      await outbox.flush(); // 'create' failed and now waits 2 s.
+      online = true;
+
+      await outbox.remove('create');
+      final report = await outbox.flush();
+
+      expect(report.sent.single.id, 'note');
+      expect(report.isDrained, isTrue);
+    });
+
+    test('moves nextDue on to the write behind it', () async {
+      final outbox = outboxWith((_) => const SendResult.retry('offline'));
+      await outbox.add('t', const {}, id: 'first');
+      await outbox.flush(); // 'first' waits until start + 2 s.
+      await outbox.add('t', const {}, id: 'second');
+
+      await outbox.remove('first');
+
+      expect(await outbox.nextDue(), start);
+    });
+
+    group('while the write is being sent', () {
+      // Sends 'cancelled', takes it back while the request is on its way,
+      // and answers the request with [result]. 'next' is behind it in the
+      // same lane.
+      Future<(Outbox, FlushReport)> removeDuringSend(
+        SendResult result, {
+        int maxAttempts = 8,
+      }) async {
+        late Outbox outbox;
+        outbox = outboxWith((entry) async {
+          if (entry.id != 'cancelled') return const SendResult.done();
+          expect(await outbox.remove('cancelled'), isTrue);
+          return result;
+        }, maxAttempts: maxAttempts);
+        await outbox.add('booking.create', const {}, id: 'cancelled');
+        await outbox.add('booking.note', const {}, id: 'next');
+
+        return (outbox, await outbox.flush());
+      }
+
+      test('does not put it back when the attempt failed', () async {
+        final (outbox, report) = await removeDuringSend(
+          const SendResult.retry('HTTP 503'),
+        );
+
+        expect(await outbox.pending(), isEmpty);
+        expect(report.dropped, isEmpty);
+        expect(report.sent.single.id, 'next');
+        expect(report.isDrained, isTrue);
+      });
+
+      test('does not report it as given up on the last attempt', () async {
+        final (outbox, report) = await removeDuringSend(
+          const SendResult.retry('HTTP 503'),
+          maxAttempts: 1,
+        );
+
+        expect(await outbox.pending(), isEmpty);
+        expect(report.dropped, isEmpty);
+      });
+
+      test('reports it as sent when the backend accepted it', () async {
+        final (outbox, report) = await removeDuringSend(
+          const SendResult.done(),
+        );
+
+        expect(report.sent.map((entry) => entry.id), ['cancelled', 'next']);
+        expect(await outbox.pending(), isEmpty);
+      });
+
+      test('reports it as dropped when the backend refused it', () async {
+        final (outbox, report) = await removeDuringSend(
+          const SendResult.discard('Slot is taken'),
+        );
+
+        expect(report.dropped.single.entry.id, 'cancelled');
+        expect(report.dropped.single.reason, 'Slot is taken');
+        expect(report.sent.single.id, 'next');
+        expect(await outbox.pending(), isEmpty);
+      });
+
+      test('does not put it back when the sender throws', () async {
+        late Outbox outbox;
+        outbox = outboxWith((_) async {
+          await outbox.remove('cancelled');
+          throw StateError('no route to host');
+        });
+        await outbox.add('booking.create', const {}, id: 'cancelled');
+
+        final report = await outbox.flush();
+
+        expect(await outbox.pending(), isEmpty);
+        expect(report.isDrained, isTrue);
+      });
+
+      test('keeps a write that is added again under the same id', () async {
+        late Outbox outbox;
+        var first = true;
+        outbox = outboxWith((_) async {
+          if (!first) return const SendResult.done();
+          first = false;
+          await outbox.remove('profile');
+          await outbox.add('profile.update', {'name': 'B'}, id: 'profile');
+          return const SendResult.retry('HTTP 503');
+        });
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+
+        final report = await outbox.flush();
+
+        final entry = (await outbox.pending()).single;
+        expect(report.waiting, 1);
+        expect(entry.payload, {'name': 'B'});
+        expect(entry.attempts, 0);
+      });
+
+      test('stays removed when it was replaced first', () async {
+        late Outbox outbox;
+        outbox = outboxWith((_) async {
+          await outbox.add('profile.update', {'name': 'B'}, id: 'profile');
+          await outbox.remove('profile');
+          return const SendResult.retry('HTTP 503');
+        });
+        await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+
+        final report = await outbox.flush();
+
+        expect(await outbox.pending(), isEmpty);
+        expect(report.isDrained, isTrue);
+      });
+
+      test('does not carry over to the next write of the flush', () async {
+        late Outbox outbox;
+        outbox = outboxWith((entry) async {
+          if (entry.id == 'cancelled') await outbox.remove('cancelled');
+          return const SendResult.retry('HTTP 503');
+        });
+        await outbox.add('t', const {}, id: 'cancelled', lane: 'a');
+        await outbox.add('t', const {}, id: 'kept', lane: 'b');
+
+        final report = await outbox.flush();
+
+        final entry = (await outbox.pending()).single;
+        expect(entry.id, 'kept');
+        expect(entry.attempts, 1);
+        expect(report.waiting, 1);
+      });
+    });
+  });
+
   group('nextDue', () {
     test('is null for an empty outbox', () async {
       final outbox = outboxWith((_) => const SendResult.done());
