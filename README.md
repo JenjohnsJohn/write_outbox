@@ -11,7 +11,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.3.0, not on pub.dev yet. The API may still change.
+> Status: 0.3.1, not on pub.dev yet. The API may still change.
 
 ## What it does
 
@@ -83,6 +83,12 @@ deliver. Typical moments:
 
 Calling `flush` while one is running returns the running one, so these
 triggers can overlap freely.
+
+`add` and `remove` can be called while a flush runs. A write that is added
+then goes out with the next flush; `FlushReport.waiting` counts it, so
+`isDrained` is only true when the outbox really is empty. A write that is
+replaced or taken back before its turn is sent in its new version, or not at
+all.
 
 ### Lanes
 

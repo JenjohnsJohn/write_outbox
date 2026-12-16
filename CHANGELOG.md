@@ -1,3 +1,12 @@
+## 0.3.1
+
+- Fix: a write that was replaced (`add` with the same `id`) while the flush
+  was busy with an earlier write was sent in its old version, and the newer
+  one was then lost. A write that was taken back at that point was sent
+  anyway. The flush now reads each write again right before it sends it.
+- Fix: `FlushReport.waiting` and `isDrained` left out writes that were added
+  during the flush, and still counted waiting writes that were taken back.
+
 ## 0.3.0
 
 - `Outbox.remove(id)`: takes a write out of the outbox before it was
