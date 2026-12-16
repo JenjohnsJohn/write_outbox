@@ -5,6 +5,9 @@ import 'outbox_store.dart';
 ///
 /// Useful in tests and examples, and as a reference for a persistent store.
 final class InMemoryOutboxStore implements OutboxStore {
+  /// Creates an empty store.
+  InMemoryOutboxStore();
+
   // A map literal keeps insertion order, and replacing a value keeps the
   // key's place - exactly the ordering the interface asks for.
   final Map<String, OutboxEntry> _entries = {};
