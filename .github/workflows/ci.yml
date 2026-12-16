@@ -45,6 +45,29 @@ jobs:
       - name: Run the example
         run: dart run example/write_outbox_example.dart
 
+      - name: Check the API docs
+        if: matrix.sdk == 'stable'
+        run: dart doc --dry-run
+
       - name: Check the package can be published
         if: matrix.sdk == 'stable'
         run: dart pub publish --dry-run
+
+  score:
+    name: pub.dev score (pana)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      # Pinned, so a new pana release cannot turn the build red on its own.
+      - name: Install pana
+        run: dart pub global activate pana 0.23.19
+
+      # Fails when the package would not get every point on pub.dev.
+      - name: Check the score
+        run: dart pub global run pana --no-warning --exit-code-threshold 0 .
