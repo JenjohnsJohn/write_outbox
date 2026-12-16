@@ -11,7 +11,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.3.1, not on pub.dev yet. The API may still change.
+> Status: 0.3.2, not on pub.dev yet. The API may still change.
 
 ## What it does
 
@@ -249,7 +249,12 @@ dart format --output=none --set-exit-if-changed .
 dart analyze --fatal-infos
 dart test
 dart run example/write_outbox_example.dart
+dart doc --dry-run
 ```
+
+CI runs the same steps on the oldest supported SDK and on stable, and a
+second job runs [pana](https://pub.dev/packages/pana) - the analysis behind
+the pub.dev score - and fails when a point is lost.
 
 ## Licence
 
