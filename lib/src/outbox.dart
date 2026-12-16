@@ -148,6 +148,9 @@ final class Outbox {
   /// Writes added during a flush are picked up by the next one, and so is
   /// a write that was replaced while it was being sent. A write that was
   /// taken back with [remove] during its request is not tried again.
+  ///
+  /// A write that is replaced or taken back while the flush is still busy
+  /// with an earlier one is sent in its new version, or not at all.
   Future<FlushReport> flush() =>
       _running ??= _flush().whenComplete(() => _running = null);
 
@@ -155,17 +158,17 @@ final class Outbox {
     final sent = <OutboxEntry>[];
     final dropped = <DroppedEntry>[];
     final waitingLanes = <String>{};
-    var waiting = 0;
 
-    for (final entry in await _store.loadAll()) {
-      if (waitingLanes.contains(entry.lane)) {
-        waiting++;
-        continue;
-      }
+    for (final listed in await _store.loadAll()) {
+      if (waitingLanes.contains(listed.lane)) continue;
+      // The list was read when the flush started. While earlier requests
+      // were running the app may have replaced this write or taken it
+      // back, so the version to send is the one in the store now.
+      final entry = await _current(listed.id);
+      if (entry == null || waitingLanes.contains(entry.lane)) continue;
       final due = entry.nextAttemptAt;
       if (due != null && due.isAfter(_now())) {
         waitingLanes.add(entry.lane);
-        waiting++;
         continue;
       }
 
@@ -179,7 +182,6 @@ final class Outbox {
         // belongs to the old version; the new one has not been sent, so it
         // stays, is due at once and keeps its place in the lane.
         waitingLanes.add(entry.lane);
-        waiting++;
         continue;
       }
 
@@ -217,12 +219,21 @@ final class Outbox {
               ),
             );
             waitingLanes.add(entry.lane);
-            waiting++;
           }
       }
     }
 
+    // Counted at the end and not along the way: the app may have added or
+    // taken back writes while the requests were running.
+    final waiting = (await _store.loadAll()).length;
     return FlushReport(sent: sent, dropped: dropped, waiting: waiting);
+  }
+
+  Future<OutboxEntry?> _current(String id) async {
+    for (final entry in await _store.loadAll()) {
+      if (entry.id == id) return entry;
+    }
+    return null;
   }
 
   Future<SendResult> _attempt(OutboxEntry entry) async {
@@ -259,7 +270,8 @@ final class FlushReport {
   /// the user or log them - the outbox no longer has them.
   final List<DroppedEntry> dropped;
 
-  /// How many writes are still in the outbox.
+  /// How many writes were in the outbox when the flush ended, including
+  /// the ones the app added while it ran.
   final int waiting;
 
   /// Whether nothing is left to deliver.
