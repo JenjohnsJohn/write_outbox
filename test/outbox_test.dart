@@ -718,6 +718,141 @@ void main() {
     });
   });
 
+  group('a write that changes while the flush is busy with another', () {
+    // The flush is sending `first`; meanwhile the app changes `profile`,
+    // which is next in line.
+    Future<(Outbox, FlushReport, List<Object?>)> changeNextInLine(
+      Future<void> Function(Outbox outbox) change, {
+      SendResult profileResult = const SendResult.done(),
+    }) async {
+      late Outbox outbox;
+      final names = <Object?>[];
+      outbox = outboxWith((entry) async {
+        if (entry.id == 'first') {
+          await change(outbox);
+          return const SendResult.done();
+        }
+        names.add(entry.payload['name']);
+        return profileResult;
+      });
+      await outbox.add('booking.create', const {}, id: 'first', lane: 'a');
+      await outbox.add('profile.update', {'name': 'A'}, id: 'profile');
+
+      return (outbox, await outbox.flush(), names);
+    }
+
+    test('is sent in its new version when it was replaced', () async {
+      final (outbox, report, names) = await changeNextInLine(
+        (outbox) => outbox.add('profile.update', {'name': 'B'}, id: 'profile'),
+      );
+
+      expect(names, ['B']);
+      expect(report.sent.last.payload, {'name': 'B'});
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('keeps its new version when the attempt fails', () async {
+      final (outbox, report, _) = await changeNextInLine(
+        (outbox) => outbox.add('profile.update', {'name': 'B'}, id: 'profile'),
+        profileResult: const SendResult.retry('HTTP 503'),
+      );
+
+      final waiting = (await outbox.pending()).single;
+      expect(waiting.payload, {'name': 'B'});
+      expect(waiting.attempts, 1);
+      expect(report.waiting, 1);
+    });
+
+    test('is not sent when it was taken back', () async {
+      final (outbox, report, names) = await changeNextInLine(
+        (outbox) => outbox.remove('profile'),
+      );
+
+      expect(names, isEmpty);
+      expect(report.sent.single.id, 'first');
+      expect(report.isDrained, isTrue);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('no longer holds back its lane when it was taken back', () async {
+      late Outbox outbox;
+      outbox = outboxWith((entry) async {
+        if (entry.id == 'first') await outbox.remove('create');
+        return const SendResult.done();
+      });
+      await outbox.add('other', const {}, id: 'first', lane: 'a');
+      await outbox.add('booking.create', const {}, id: 'create', lane: 'b');
+      await outbox.add('booking.note', const {}, id: 'note', lane: 'b');
+
+      final report = await outbox.flush();
+
+      expect(report.sent.map((entry) => entry.id), ['first', 'note']);
+    });
+  });
+
+  group('the waiting count of a flush', () {
+    test('includes a write that was added while the flush ran', () async {
+      late Outbox outbox;
+      outbox = outboxWith((entry) async {
+        if (entry.type == 'booking.create') {
+          await outbox.add('booking.note', const {});
+        }
+        return const SendResult.done();
+      });
+      await outbox.add('booking.create', const {});
+
+      final report = await outbox.flush();
+
+      expect(report.sent.single.type, 'booking.create');
+      expect(report.waiting, 1);
+      expect(report.isDrained, isFalse);
+      expect((await outbox.pending()).single.type, 'booking.note');
+    });
+
+    test('leaves out a waiting write that was taken back meanwhile', () async {
+      late Outbox outbox;
+      outbox = outboxWith((entry) async {
+        if (entry.id == 'first') await outbox.remove('later');
+        return const SendResult.done();
+      });
+      // Its lane is waiting for a retry, so the flush passes it by.
+      await store.put(
+        OutboxEntry(
+          id: 'later',
+          type: 'profile.update',
+          payload: const {},
+          createdAt: start,
+          lane: 'profile',
+          attempts: 1,
+          nextAttemptAt: start.add(const Duration(minutes: 1)),
+        ),
+      );
+      await outbox.add('booking.create', const {}, id: 'first');
+
+      final report = await outbox.flush();
+
+      expect(report.sent.single.id, 'first');
+      expect(report.waiting, 0);
+      expect(report.isDrained, isTrue);
+    });
+
+    test('matches the outbox when nothing changed during the flush', () async {
+      final outbox = outboxWith(
+        (entry) => entry.type == 'ok'
+            ? const SendResult.done()
+            : const SendResult.retry('HTTP 503'),
+      );
+      await outbox.add('ok', const {}, lane: 'a');
+      await outbox.add('later', const {}, lane: 'b');
+      await outbox.add('behind', const {}, lane: 'b');
+
+      final report = await outbox.flush();
+
+      expect(report.waiting, 2);
+      expect(await outbox.pending(), hasLength(report.waiting));
+    });
+  });
+
   test('refuses a maxAttempts below 1', () {
     expect(
       () => outboxWith((_) => const SendResult.done(), maxAttempts: 0),
