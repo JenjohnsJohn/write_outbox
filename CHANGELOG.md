@@ -1,3 +1,11 @@
+## 0.3.2
+
+- Docs: `OutboxStore` said that a store is only ever called from one flush
+  at a time. `add` and `remove` may call it while a flush is waiting for the
+  backend; the interface now says so, and what that means for a store.
+- Docs: `InMemoryOutboxStore()` has a doc comment.
+- CI checks the generated API docs and the pub.dev score.
+
 ## 0.3.1
 
 - Fix: a write that was replaced (`add` with the same `id`) while the flush
