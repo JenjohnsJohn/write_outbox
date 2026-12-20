@@ -1,0 +1,15 @@
+name: Publish to pub.dev
+
+# Runs when a version tag (v1.2.3) is pushed. pub.dev accepts the upload
+# through GitHub's OIDC token, so no secret is stored in this repository.
+# The tag must match the version in pubspec.yaml.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+jobs:
+  publish:
+    permissions:
+      id-token: write # needed for the OIDC token pub.dev checks
+    uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
