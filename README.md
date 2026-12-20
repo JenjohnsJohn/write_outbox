@@ -1,6 +1,7 @@
 # write_outbox
 
 [![CI](https://github.com/JenjohnsJohn/write_outbox/actions/workflows/ci.yml/badge.svg)](https://github.com/JenjohnsJohn/write_outbox/actions/workflows/ci.yml)
+[![pub package](https://img.shields.io/pub/v/write_outbox.svg)](https://pub.dev/packages/write_outbox)
 
 A small outbox for offline-first Dart and Flutter apps. The app saves a write
 (create a booking, update a profile) locally first and shows the result at
@@ -11,7 +12,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.3.2, not on pub.dev yet. The API may still change.
+> Status: 0.3.2, on [pub.dev](https://pub.dev/packages/write_outbox). The API may still change before 1.0.
 
 ## What it does
 
@@ -29,6 +30,12 @@ the optional file store needs `dart:io` (everything except the web).
 - **Storage is an interface.** Three methods. Included: an in-memory store
   and a file store that survives restarts; anything else (SQLite, a key-value
   box) is a few lines.
+
+## Install
+
+```sh
+dart pub add write_outbox
+```
 
 ## Usage
 
