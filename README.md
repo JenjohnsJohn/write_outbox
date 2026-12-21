@@ -12,7 +12,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: on [pub.dev](https://pub.dev/packages/write_outbox) - the badge shows the published version. The API may still change before 1.0.
+> Status: published on [pub.dev](https://pub.dev/packages/write_outbox). The API may still change before 1.0.
 
 ## What it does
 
