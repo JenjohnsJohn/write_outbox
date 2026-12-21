@@ -12,7 +12,7 @@ dropped.
 Pure Dart, no dependencies. The core works on every platform Dart runs on;
 the optional file store needs `dart:io` (everything except the web).
 
-> Status: 0.3.2, on [pub.dev](https://pub.dev/packages/write_outbox). The API may still change before 1.0.
+> Status: on [pub.dev](https://pub.dev/packages/write_outbox) - the badge shows the published version. The API may still change before 1.0.
 
 ## What it does
 
@@ -144,6 +144,26 @@ may still receive it - the running flush then lists it under `sent` (or
 request. `false` means the write was no longer in the outbox, so it has been
 delivered or dropped before.
 
+### Showing what is not saved yet
+
+```dart
+final subscription = outbox.changes.listen((_) async {
+  final unsent = (await outbox.pending()).length;
+  // "3 changes not saved yet", or hide the note when it is 0.
+});
+```
+
+`changes` fires each time the writes in the outbox have changed: after `add`,
+after a `remove` that found the write, and during a flush after each write
+that was delivered, dropped, or tried without success. The event carries no
+data - the store already has the change, so the listener reads `pending()`
+or `nextDue()` and always gets the current state, also when two changes
+come close together.
+
+Listeners run after the outbox has moved on, so a listener may call `add`,
+`remove` or `flush` itself. Only changes made through this `Outbox` are
+reported. `close()` ends the stream; the outbox keeps working without it.
+
 ### A persistent store
 
 `FileOutboxStore` keeps the entries in one file, so writes that were queued
@@ -234,6 +254,10 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   an outbox also replaces and removes entries, and a half-written line after
   a crash would need a recovery rule. Write-to-temporary-then-rename gives
   all-or-nothing with no recovery code, and the list is short by nature.
+- **`changes` says that something changed, not what.** An event with the new
+  count would be out of date as soon as a second change follows, and an event
+  with the entry would have to say which of five things happened to it. The
+  listener asks for what it shows, and asks the store, which is the truth.
 - **No connectivity plugin, no timers.** "Online" according to the OS does not
   mean the backend is reachable, and background execution differs per
   platform. The package stays pure Dart and leaves the trigger to the app.
