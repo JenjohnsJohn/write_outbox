@@ -37,10 +37,17 @@ Future<void> main() async {
 
   print('Offline: ${await outbox.flush()}');
 
+  // What a screen would show next to the bookings while they go out.
+  outbox.changes.listen((_) async {
+    print('  not saved yet: ${(await outbox.pending()).length}');
+  });
+
   online = true;
   final report = await outbox.flush();
   print('Online:  $report');
   for (final dropped in report.dropped) {
     print('  dropped ${dropped.entry.type}: ${dropped.reason}');
   }
+
+  await outbox.close();
 }
