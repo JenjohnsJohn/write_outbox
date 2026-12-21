@@ -1,3 +1,13 @@
+## 0.4.0
+
+- `Outbox.changes`: a stream that fires each time the writes in the outbox
+  have changed - after `add`, after a `remove` that found the write, and
+  during a flush after each write that was delivered, dropped, or tried
+  without success. An app can show "3 changes not saved yet" without asking
+  after every call. The event carries no data; read `pending()` or
+  `nextDue()` in the listener.
+- `Outbox.close()` ends that stream. The outbox keeps working afterwards.
+
 ## 0.3.2
 
 - Docs: `OutboxStore` said that a store is only ever called from one flush

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'backoff.dart';
@@ -13,7 +14,8 @@ import 'send_result.dart';
 /// final report = await outbox.flush();
 /// ```
 ///
-/// [remove] takes a write back before it was delivered.
+/// [remove] takes a write back before it was delivered. [changes] tells the
+/// app when the list of waiting writes is no longer what it was.
 ///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
@@ -49,6 +51,7 @@ final class Outbox {
   final OutboxSender _send;
   final DateTime Function() _now;
   final math.Random _random;
+  final StreamController<void> _changes = StreamController.broadcast();
 
   Future<FlushReport>? _running;
   int _idCounter = 0;
@@ -59,6 +62,39 @@ final class Outbox {
   String? _sendingId;
   bool _replacedWhileSending = false;
   bool _removedWhileSending = false;
+
+  /// Fires each time the writes in the outbox have changed.
+  ///
+  /// That is after [add] and after a [remove] that found the write, and
+  /// during [flush] after each write that was delivered, dropped, or tried
+  /// without success - a failed attempt changes the entry's
+  /// [OutboxEntry.attempts], [OutboxEntry.nextAttemptAt] and
+  /// [OutboxEntry.lastError]. A flush that had nothing to send does not
+  /// fire.
+  ///
+  /// The event carries no data. The store has the change when it fires, so
+  /// read [pending] or [nextDue] in the listener:
+  ///
+  /// ```dart
+  /// outbox.changes.listen((_) async {
+  ///   final unsent = (await outbox.pending()).length;
+  ///   // show "3 changes not saved yet"
+  /// });
+  /// ```
+  ///
+  /// Listeners are called after the outbox has moved on, never in the
+  /// middle of [add], [remove] or [flush], so a listener may call any of
+  /// them. Any number of listeners can subscribe; one that subscribes later
+  /// is not told about earlier changes. Only changes made through this
+  /// outbox are reported, not what other code does to the store.
+  Stream<void> get changes => _changes.stream;
+
+  /// Ends [changes]: its listeners get a done event and nothing after it.
+  ///
+  /// Call this when the outbox is no longer shown or used, for example when
+  /// the user signs out. The outbox itself needs no closing; [add],
+  /// [remove] and [flush] keep working afterwards, without events.
+  Future<void> close() => _changes.close();
 
   /// Saves a write for delivery and returns its entry.
   ///
@@ -96,6 +132,7 @@ final class Outbox {
       _removedWhileSending = false;
     }
     await _store.put(entry);
+    _changed();
     return entry;
   }
 
@@ -120,7 +157,10 @@ final class Outbox {
       _replacedWhileSending = false;
     }
     final waiting = (await _store.loadAll()).any((entry) => entry.id == id);
-    if (waiting) await _store.remove(id);
+    if (waiting) {
+      await _store.remove(id);
+      _changed();
+    }
     return waiting;
   }
 
@@ -195,14 +235,17 @@ final class Outbox {
       switch (result) {
         case SendDone():
           await _store.remove(entry.id);
+          _changed();
           sent.add(entry);
         case SendDiscard(:final reason):
           await _store.remove(entry.id);
+          _changed();
           dropped.add(DroppedEntry(entry, reason));
         case SendRetry(:final reason):
           final attempts = entry.attempts + 1;
           if (attempts >= maxAttempts) {
             await _store.remove(entry.id);
+            _changed();
             dropped.add(
               DroppedEntry(
                 entry,
@@ -218,6 +261,7 @@ final class Outbox {
                 error: reason,
               ),
             );
+            _changed();
             waitingLanes.add(entry.lane);
           }
       }
@@ -227,6 +271,10 @@ final class Outbox {
     // taken back writes while the requests were running.
     final waiting = (await _store.loadAll()).length;
     return FlushReport(sent: sent, dropped: dropped, waiting: waiting);
+  }
+
+  void _changed() {
+    if (!_changes.isClosed) _changes.add(null);
   }
 
   Future<OutboxEntry?> _current(String id) async {
