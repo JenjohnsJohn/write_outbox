@@ -18,9 +18,18 @@ Future<void> main() async {
     return const SendResult.done();
   }
 
+  // Two reschedules of the same booking that are both still waiting become
+  // one request with the later time.
+  Map<String, Object?>? coalesce(OutboxEntry waiting, OutboxEntry added) {
+    if (waiting.type != 'booking.reschedule') return null;
+    if (added.type != 'booking.reschedule') return null;
+    return {...waiting.payload, ...added.payload};
+  }
+
   final outbox = Outbox(
     store: InMemoryOutboxStore(),
     send: send,
+    coalesce: coalesce,
     // No waiting between attempts, so the example finishes at once.
     backoff: const Backoff(initial: Duration.zero, jitter: 0),
   );
@@ -32,6 +41,11 @@ Future<void> main() async {
   await outbox.add('booking.reschedule', {
     'id': 42,
     'start': '2026-12-10T11:00:00Z',
+  }, lane: 'booking:42');
+  // The user picks another time before the app is online again.
+  await outbox.add('booking.reschedule', {
+    'id': 42,
+    'start': '2026-12-10T14:00:00Z',
   }, lane: 'booking:42');
   await outbox.add('booking.create', {'id': 43}, lane: 'booking:43');
 
