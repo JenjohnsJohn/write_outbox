@@ -15,7 +15,8 @@ import 'send_result.dart';
 /// ```
 ///
 /// [remove] takes a write back before it was delivered. [changes] tells the
-/// app when the list of waiting writes is no longer what it was.
+/// app when the list of waiting writes is no longer what it was. A
+/// `coalesce` hook lets a new write join the one that waits in front of it.
 ///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
@@ -25,15 +26,22 @@ final class Outbox {
   ///
   /// A write is dropped after [maxAttempts] failed attempts. [now] and
   /// [random] exist so tests can control time and jitter.
+  ///
+  /// With [coalesce], [add] asks whether a new write can join the newest
+  /// waiting write of its lane instead of becoming a request of its own,
+  /// see [OutboxCoalescer]. The hook is not saved in the store: pass it
+  /// again when the outbox is created after a restart.
   Outbox({
     required OutboxStore store,
     required OutboxSender send,
+    OutboxCoalescer? coalesce,
     this.backoff = const Backoff(),
     this.maxAttempts = 8,
     DateTime Function() now = DateTime.now,
     math.Random? random,
   }) : _store = store,
        _send = send,
+       _coalesce = coalesce,
        _now = now,
        _random = random ?? math.Random() {
     if (maxAttempts < 1) {
@@ -49,6 +57,7 @@ final class Outbox {
 
   final OutboxStore _store;
   final OutboxSender _send;
+  final OutboxCoalescer? _coalesce;
   final DateTime Function() _now;
   final math.Random _random;
   final StreamController<void> _changes = StreamController.broadcast();
@@ -62,6 +71,18 @@ final class Outbox {
   String? _sendingId;
   bool _replacedWhileSending = false;
   bool _removedWhileSending = false;
+
+  // What [add] needs to know to coalesce safely. [_busyId] is the write the
+  // flush is sending or still settling in the store; [_flushSteps] moves
+  // each time the flush takes a write up or is done with one, so a list
+  // that was read across such a step is known to be out of date.
+  // [_removing] holds the ids [remove] is working on, [_merging] the ids a
+  // merged payload is being saved for.
+  String? _busyId;
+  int _flushSteps = 0;
+  final List<String> _removing = [];
+  final Map<String, Future<void>> _merging = {};
+  Future<void> _lastCoalescingAdd = Future.value();
 
   /// Fires each time the writes in the outbox have changed.
   ///
@@ -111,6 +132,12 @@ final class Outbox {
   /// [flush] sends it. The backend can then see the same id twice with
   /// different payloads; give the newer write its own id (and the same
   /// [lane]) when the backend treats a repeated id as a duplicate.
+  ///
+  /// When the outbox has a coalesce hook and no [id] is passed, the write
+  /// may be merged into the newest waiting write of its [lane]. The entry
+  /// that is returned is then that write with its new payload: it has the
+  /// earlier id, and [remove] with that id takes back both. See
+  /// [OutboxCoalescer] for when the hook is asked.
   Future<OutboxEntry> add(
     String type,
     Map<String, Object?> payload, {
@@ -124,6 +151,7 @@ final class Outbox {
       createdAt: _now().toUtc(),
       lane: lane,
     );
+    if (_coalesce != null && id == null) return _addOrMerge(entry);
     // Set before the store is called: the answer to the request may arrive
     // while the store is still saving, and the flush must not remove or
     // overwrite the entry that is being saved here.
@@ -156,13 +184,81 @@ final class Outbox {
       _removedWhileSending = true;
       _replacedWhileSending = false;
     }
-    final waiting = (await _store.loadAll()).any((entry) => entry.id == id);
-    if (waiting) {
-      await _store.remove(id);
-      _changed();
+    _removing.add(id);
+    try {
+      final waiting = (await _store.loadAll()).any((entry) => entry.id == id);
+      if (waiting) {
+        await _store.remove(id);
+        _changed();
+      }
+      return waiting;
+    } finally {
+      _removing.remove(id);
     }
-    return waiting;
   }
+
+  Future<OutboxEntry> _addOrMerge(OutboxEntry added) async {
+    // One at a time: a second add must see what the first one saved, or
+    // both would merge into the same old payload and one would be lost.
+    final previous = _lastCoalescingAdd;
+    final finished = Completer<void>();
+    _lastCoalescingAdd = finished.future;
+    await previous;
+    try {
+      OutboxEntry? waiting;
+      while (true) {
+        final steps = _flushSteps;
+        final entries = await _store.loadAll();
+        // The flush took a write up or finished one while the list was
+        // read. The list may still show a write that is gone by now.
+        if (steps != _flushSteps) continue;
+        for (final entry in entries) {
+          if (entry.lane == added.lane) waiting = entry;
+        }
+        break;
+      }
+      // No await from here until the store is called: the checks below
+      // have to hold at the moment the merged write is handed over.
+      final payload = waiting == null || !_canMergeInto(waiting)
+          ? null
+          : _coalesce!(waiting, added);
+      if (waiting == null || payload == null) {
+        await _store.put(added);
+        _changed();
+        return added;
+      }
+
+      final merged = OutboxEntry(
+        id: waiting.id,
+        type: waiting.type,
+        payload: Map.unmodifiable(payload),
+        createdAt: waiting.createdAt,
+        lane: waiting.lane,
+      );
+      // The flush waits for this before it sends the write, so it cannot
+      // send the old payload and then remove the new one.
+      final saved = Completer<void>();
+      _merging[merged.id] = saved.future;
+      try {
+        await _store.put(merged);
+      } finally {
+        unawaited(_merging.remove(merged.id));
+        saved.complete();
+      }
+      _changed();
+      return merged;
+    } finally {
+      finished.complete();
+    }
+  }
+
+  // A write the backend may already have seen keeps its payload: one that
+  // is on its way, one that was tried before, and one the app is taking
+  // back at this moment.
+  bool _canMergeInto(OutboxEntry waiting) =>
+      waiting.attempts == 0 &&
+      waiting.id != _busyId &&
+      !_removing.contains(waiting.id);
 
   /// The writes that are still waiting, oldest first.
   Future<List<OutboxEntry>> pending() => _store.loadAll();
@@ -191,8 +287,13 @@ final class Outbox {
   ///
   /// A write that is replaced or taken back while the flush is still busy
   /// with an earlier one is sent in its new version, or not at all.
-  Future<FlushReport> flush() =>
-      _running ??= _flush().whenComplete(() => _running = null);
+  ///
+  /// A write that [add] merged another one into is sent once, with the
+  /// merged payload.
+  Future<FlushReport> flush() => _running ??= _flush().whenComplete(() {
+    _running = null;
+    if (_busyId != null) _settled();
+  });
 
   Future<FlushReport> _flush() async {
     final sent = <OutboxEntry>[];
@@ -204,7 +305,17 @@ final class Outbox {
       // The list was read when the flush started. While earlier requests
       // were running the app may have replaced this write or taken it
       // back, so the version to send is the one in the store now.
-      final entry = await _current(listed.id);
+      var entry = await _current(listed.id);
+      // An [add] may be saving a merged payload for this write right now.
+      // Wait for it, so the request carries what the store will hold.
+      for (
+        var saving = _merging[listed.id];
+        saving != null;
+        saving = _merging[listed.id]
+      ) {
+        await saving;
+        entry = await _current(listed.id);
+      }
       if (entry == null || waitingLanes.contains(entry.lane)) continue;
       final due = entry.nextAttemptAt;
       if (due != null && due.isAfter(_now())) {
@@ -213,6 +324,8 @@ final class Outbox {
       }
 
       _sendingId = entry.id;
+      _busyId = entry.id;
+      _flushSteps++;
       _replacedWhileSending = false;
       _removedWhileSending = false;
       final result = await _attempt(entry);
@@ -221,6 +334,7 @@ final class Outbox {
         // The app replaced this write while it was on its way. The result
         // belongs to the old version; the new one has not been sent, so it
         // stays, is due at once and keeps its place in the lane.
+        _settled();
         waitingLanes.add(entry.lane);
         continue;
       }
@@ -229,6 +343,7 @@ final class Outbox {
         // The app took this write back while it was on its way and the
         // attempt failed: there is nothing to try again and nothing that
         // holds back the rest of the lane.
+        _settled();
         continue;
       }
 
@@ -265,12 +380,20 @@ final class Outbox {
             waitingLanes.add(entry.lane);
           }
       }
+      _settled();
     }
 
     // Counted at the end and not along the way: the app may have added or
     // taken back writes while the requests were running.
     final waiting = (await _store.loadAll()).length;
     return FlushReport(sent: sent, dropped: dropped, waiting: waiting);
+  }
+
+  // The flush is done with the write it was sending: the store has the
+  // outcome, so [add] may read the list and merge again.
+  void _settled() {
+    _busyId = null;
+    _flushSteps++;
   }
 
   void _changed() {
