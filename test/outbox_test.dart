@@ -853,6 +853,219 @@ void main() {
     });
   });
 
+  group('changes', () {
+    // The events [action] causes. Events arrive after the call that caused
+    // them has returned, so earlier ones are let through first.
+    late int events;
+    Future<int> eventsAfter(Future<void> Function() action) async {
+      await pumpEventQueue();
+      final before = events;
+      await action();
+      await pumpEventQueue();
+      return events - before;
+    }
+
+    Outbox listenedOutbox(
+      FutureOr<SendResult> Function(OutboxEntry entry) send, {
+      int maxAttempts = 8,
+    }) {
+      events = 0;
+      final outbox = outboxWith(send, maxAttempts: maxAttempts);
+      outbox.changes.listen((_) => events++);
+      return outbox;
+    }
+
+    test('fires after add', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+
+      expect(await eventsAfter(() => outbox.add('t', const {})), 1);
+    });
+
+    test('fires when a write is replaced', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+      await outbox.add('profile', {'name': 'A'}, id: 'profile');
+
+      expect(
+        await eventsAfter(
+          () => outbox.add('profile', {'name': 'B'}, id: 'profile'),
+        ),
+        1,
+      );
+    });
+
+    test('fires when a waiting write is taken back', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+      final entry = await outbox.add('t', const {});
+
+      expect(await eventsAfter(() => outbox.remove(entry.id)), 1);
+    });
+
+    test('does not fire when remove finds nothing', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+      await outbox.add('t', const {});
+
+      expect(await eventsAfter(() => outbox.remove('unknown')), 0);
+    });
+
+    test('fires once for each write a flush delivers', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+      await outbox.add('a', const {});
+      await outbox.add('b', const {});
+      await outbox.add('c', const {});
+
+      expect(await eventsAfter(outbox.flush), 3);
+    });
+
+    test('fires for a write the backend refuses', () async {
+      final outbox = listenedOutbox((_) => const SendResult.discard('no'));
+      await outbox.add('t', const {});
+
+      expect(await eventsAfter(outbox.flush), 1);
+    });
+
+    test('fires for a failed attempt, because the entry changed', () async {
+      final outbox = listenedOutbox((_) => const SendResult.retry('offline'));
+      await outbox.add('t', const {});
+
+      expect(await eventsAfter(outbox.flush), 1);
+      expect((await outbox.pending()).single.lastError, 'offline');
+    });
+
+    test('fires when a write is given up', () async {
+      final outbox = listenedOutbox(
+        (_) => const SendResult.retry(),
+        maxAttempts: 1,
+      );
+      await outbox.add('t', const {});
+
+      expect(await eventsAfter(outbox.flush), 1);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('does not fire for a flush of an empty outbox', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+
+      expect(await eventsAfter(outbox.flush), 0);
+    });
+
+    test('does not fire for a flush in which nothing is due', () async {
+      final outbox = listenedOutbox((_) => const SendResult.retry());
+      await outbox.add('t', const {});
+      await outbox.flush();
+
+      // Still inside the 2 s wait: no request, no change.
+      now = start.add(const Duration(seconds: 1));
+      expect(await eventsAfter(outbox.flush), 0);
+      expect(requests, hasLength(1));
+    });
+
+    test('the store already has the change when the event arrives', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      final counts = <int>[];
+      outbox.changes.listen((_) async {
+        counts.add((await outbox.pending()).length);
+      });
+
+      await outbox.add('a', const {});
+      await pumpEventQueue();
+      await outbox.add('b', const {});
+      await pumpEventQueue();
+      final entry = await outbox.add('c', const {});
+      await pumpEventQueue();
+      await outbox.remove(entry.id);
+      await pumpEventQueue();
+
+      expect(counts, [1, 2, 3, 2]);
+    });
+
+    test('a listener may flush from inside the event', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      outbox.changes.listen((_) => outbox.flush());
+
+      await outbox.add('t', const {});
+      await pumpEventQueue();
+
+      expect(requests, ['t']);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('reaches every listener', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      var first = 0;
+      var second = 0;
+      outbox.changes.listen((_) => first++);
+      outbox.changes.listen((_) => second++);
+
+      await outbox.add('t', const {});
+      await pumpEventQueue();
+
+      expect([first, second], [1, 1]);
+    });
+
+    test('does not replay earlier changes to a late listener', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      await outbox.add('t', const {});
+      await pumpEventQueue();
+
+      var late = 0;
+      outbox.changes.listen((_) => late++);
+      await pumpEventQueue();
+
+      expect(late, 0);
+    });
+
+    test('does not report a failed attempt of a write that was taken back '
+        'during its request', () async {
+      final answer = Completer<SendResult>();
+      final outbox = listenedOutbox((_) => answer.future);
+      final entry = await outbox.add('t', const {});
+      final flush = outbox.flush();
+      await pumpEventQueue();
+
+      // One event for the removal; the failed attempt changes nothing.
+      expect(await eventsAfter(() => outbox.remove(entry.id)), 1);
+      expect(
+        await eventsAfter(() async {
+          answer.complete(const SendResult.retry());
+          await flush;
+        }),
+        0,
+      );
+    });
+
+    test('close ends the stream', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+      var done = false;
+      outbox.changes.listen((_) {}, onDone: () => done = true);
+
+      await outbox.close();
+
+      expect(done, isTrue);
+    });
+
+    test('the outbox keeps working after close, without events', () async {
+      final outbox = listenedOutbox((_) => const SendResult.done());
+      await outbox.close();
+
+      expect(
+        await eventsAfter(() async {
+          await outbox.add('t', const {});
+          await outbox.flush();
+        }),
+        0,
+      );
+      expect(requests, ['t']);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('close can be called twice', () async {
+      final outbox = outboxWith((_) => const SendResult.done());
+
+      await outbox.close();
+      await outbox.close();
+    });
+  });
+
   test('refuses a maxAttempts below 1', () {
     expect(
       () => outboxWith((_) => const SendResult.done(), maxAttempts: 0),
