@@ -27,6 +27,9 @@ the optional file store needs `dart:io` (everything except the web).
 - **No silent loss.** A write leaves the outbox only when it was delivered,
   when it is handed back in the flush report with the reason, or when the app
   takes it back itself.
+- **Edits that become one request.** With a coalesce hook, a new write can
+  replace or join the write that still waits in front of it, so two edits
+  made offline go out as one.
 - **Storage is an interface.** Three methods. Included: an in-memory store
   and a file store that survives restarts; anything else (SQLite, a key-value
   box) is a few lines.
@@ -124,6 +127,56 @@ answer to that request is, and goes out with the next flush. In that case the
 backend can see the id twice with different payloads - if it treats a
 repeated id as a duplicate, give the newer write its own id and the same
 lane instead.
+
+### Merging writes
+
+```dart
+final outbox = Outbox(
+  store: store,
+  send: sendToBackend,
+  coalesce: (waiting, added) {
+    if (waiting.type != 'profile.update') return null;
+    if (added.type != 'profile.update') return null;
+    return {...waiting.payload, ...added.payload};
+  },
+);
+
+await outbox.add('profile.update', {'name': 'Jen'}, lane: 'profile');
+await outbox.add('profile.update', {'language': 'en'}, lane: 'profile');
+// One write waits: {'name': 'Jen', 'language': 'en'}
+```
+
+Replacing by `id` needs the app to know the id and always sends the last
+payload alone. The `coalesce` hook covers the other cases: `add` shows it the
+write that waits (`waiting`) and the new one (`added`), and it returns the
+payload the waiting write should carry from now on, or `null` to keep both.
+Returning `added.payload` replaces, returning a combination merges.
+
+The waiting write keeps its id, type, lane and place in the order. `add`
+returns it with the new payload, so `remove` with the returned id takes back
+the merged write as a whole. `changes` fires once, as for every `add`; the
+number of waiting writes stays the same.
+
+The hook is only asked when the result is safe:
+
+- **Only the newest write of the lane.** Merging into an older one would move
+  the new write in front of the writes between them.
+- **Never a write that is being sent or was tried before.** The backend may
+  already have it under its id and would treat the merged one as a repeat.
+  The new write is added behind it and goes out as a request of its own;
+  later writes can merge into that one.
+- **Not a write that is being taken back** with `remove` at that moment.
+- **Not when `add` is given an `id`.** That write replaces the write with the
+  same id and nothing else.
+
+A flush that starts while a merged payload is still being saved waits for
+the store, so the request carries the merged payload and is sent once.
+
+The merged write is saved with the store's ordinary `put`, so it survives a
+restart like any other write and a store needs nothing new. The hook itself
+is a function and is not saved: pass it again when the outbox is created. It
+has to answer at once (it is not asynchronous); when it throws, `add` throws
+and nothing is saved.
 
 ### Taking a write back
 
@@ -258,6 +311,10 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   count would be out of date as soon as a second change follows, and an event
   with the entry would have to say which of five things happened to it. The
   listener asks for what it shows, and asks the store, which is the truth.
+- **The coalesce hook returns a payload, not an entry.** The id, type and
+  lane of a waiting write are what the app and the backend know it by, so a
+  merge may not change them. A write that may have reached the backend is
+  not merged into at all: a new request is cheaper than a lost edit.
 - **No connectivity plugin, no timers.** "Online" according to the OS does not
   mean the backend is reachable, and background execution differs per
   platform. The package stays pure Dart and leaves the trigger to the app.
@@ -269,6 +326,9 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   idempotency key covers that case).
 - Payloads should be JSON-encodable; the in-memory store does not check,
   the file store fails on `put` when one is not.
+- The coalesce hook can change the payload of a waiting write, not its type,
+  and it sees one write: the newest of the lane. A create followed by a
+  delete does not cancel out by itself; use `remove` for that.
 - A flush sends one write at a time. That keeps ordering simple and is fine
   for the handful of writes a phone collects while offline.
 

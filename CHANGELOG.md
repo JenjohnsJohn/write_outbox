@@ -1,3 +1,22 @@
+## 0.5.0
+
+2026-12-21
+
+- `Outbox(coalesce: ...)`: a hook that lets a new write replace or join the
+  write that still waits in front of it, so two edits of the same record
+  made offline go out as one request. `add` calls it with the newest waiting
+  write of the lane and the new write; it returns the payload the waiting
+  write should carry, or `null` to keep both. See `OutboxCoalescer`.
+- The waiting write keeps its id, type, lane and place in the order. `add`
+  returns it with the new payload, and `changes` fires once.
+- The hook is not asked about a write that is being sent, was tried before
+  or is being taken back, and not when `add` is given an `id`. The new write
+  is then added behind the waiting one, as before.
+- A flush that starts while a merged payload is being saved waits for the
+  store and sends the merged payload once.
+- Nothing changes for an outbox without the hook, and a store needs no new
+  method: the merged write is saved with `put`.
+
 ## 0.4.0
 
 - `Outbox.changes`: a stream that fires each time the writes in the outbox

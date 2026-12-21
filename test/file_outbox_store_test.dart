@@ -223,4 +223,39 @@ void main() {
     expect(report.isDrained, isTrue);
     expect(await file.readAsString(), isEmpty);
   });
+
+  test('a merged write survives a restart as one write', () async {
+    Map<String, Object?>? merge(OutboxEntry waiting, OutboxEntry added) => {
+      ...waiting.payload,
+      ...added.payload,
+    };
+    final delivered = <Map<String, Object?>>[];
+
+    final offline = Outbox(
+      store: FileOutboxStore(file),
+      send: (_) async => const SendResult.retry('offline'),
+      coalesce: merge,
+    );
+    final first = await offline.add('profile.update', {'name': 'A'});
+    await offline.add('profile.update', {'city': 'X'});
+    expect(await idsOnDisk(), [first.id]);
+
+    // A new process: the hook is passed again, the merged write is there.
+    final online = Outbox(
+      store: FileOutboxStore(file),
+      send: (entry) async {
+        delivered.add(entry.payload);
+        return const SendResult.done();
+      },
+      coalesce: merge,
+    );
+    await online.add('profile.update', {'zip': '1'});
+    final report = await online.flush();
+
+    expect(delivered, [
+      {'name': 'A', 'city': 'X', 'zip': '1'},
+    ]);
+    expect(report.isDrained, isTrue);
+    expect(await file.readAsString(), isEmpty);
+  });
 }
