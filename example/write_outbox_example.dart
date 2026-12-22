@@ -49,7 +49,11 @@ Future<void> main() async {
   }, lane: 'booking:42');
   await outbox.add('booking.create', {'id': 43}, lane: 'booking:43');
 
-  print('Offline: ${await outbox.flush()}');
+  final offline = await outbox.flush();
+  print('Offline: $offline');
+  for (final failed in offline.failed) {
+    print('  ${failed.type} waits: ${failed.lastError}');
+  }
 
   // What a screen would show next to the bookings while they go out.
   outbox.changes.listen((_) async {
