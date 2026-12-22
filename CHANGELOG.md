@@ -9,6 +9,12 @@
 - A flush that is already running is returned as it was started and does
   not begin to skip waiting times halfway.
 - `flush()` without the argument behaves as before.
+- `FlushReport.failed`: the writes a flush tried without success and kept
+  for another attempt, as they were saved afterwards (`lastError`,
+  `attempts`, `nextAttemptAt`). Before, a report with nothing sent looked
+  the same whether the backend was down or nothing was due.
+- `FlushReport.toString()` names the number of failed writes. The
+  constructor's new `failed` argument is optional.
 
 ## 0.5.0
 
