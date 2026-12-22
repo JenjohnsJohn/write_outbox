@@ -312,6 +312,7 @@ final class Outbox {
   Future<FlushReport> _flush(bool retryNow) async {
     final sent = <OutboxEntry>[];
     final dropped = <DroppedEntry>[];
+    final failed = <OutboxEntry>[];
     final waitingLanes = <String>{};
 
     for (final listed in await _store.loadAll()) {
@@ -384,13 +385,13 @@ final class Outbox {
             );
           } else {
             final wait = backoff.delayFor(attempts, random: _random);
-            await _store.put(
-              entry.afterFailedAttempt(
-                nextAttemptAt: _now().toUtc().add(wait),
-                error: reason,
-              ),
+            final kept = entry.afterFailedAttempt(
+              nextAttemptAt: _now().toUtc().add(wait),
+              error: reason,
             );
+            await _store.put(kept);
             _changed();
+            failed.add(kept);
             waitingLanes.add(entry.lane);
           }
       }
@@ -400,7 +401,12 @@ final class Outbox {
     // Counted at the end and not along the way: the app may have added or
     // taken back writes while the requests were running.
     final waiting = (await _store.loadAll()).length;
-    return FlushReport(sent: sent, dropped: dropped, waiting: waiting);
+    return FlushReport(
+      sent: sent,
+      dropped: dropped,
+      failed: failed,
+      waiting: waiting,
+    );
   }
 
   // The flush is done with the write it was sending: the store has the
@@ -446,6 +452,7 @@ final class FlushReport {
     required this.sent,
     required this.dropped,
     required this.waiting,
+    this.failed = const [],
   });
 
   /// The writes the backend accepted.
@@ -454,6 +461,32 @@ final class FlushReport {
   /// The writes that were removed without being delivered. Show these to
   /// the user or log them - the outbox no longer has them.
   final List<DroppedEntry> dropped;
+
+  /// The writes that were tried without success and stay in the outbox for
+  /// another attempt.
+  ///
+  /// Each entry is the write as it was saved after the attempt:
+  /// [OutboxEntry.lastError] says why it failed, [OutboxEntry.attempts] how
+  /// often by now, and [OutboxEntry.nextAttemptAt] when it is due again.
+  /// Use it to tell "the backend could not be reached" from "nothing was
+  /// due":
+  ///
+  /// ```dart
+  /// final report = await outbox.flush();
+  /// if (report.failed.isNotEmpty) {
+  ///   // "No connection to the server. Your changes are kept."
+  /// }
+  /// ```
+  ///
+  /// Not in this list: the writes behind a failed one in its lane (they
+  /// were not tried), a write that failed for the last time (it is in
+  /// [dropped]), and a write the app replaced or took back while its
+  /// request was on its way.
+  ///
+  /// The list says what this flush did, not what the outbox holds now: the
+  /// app may have taken a write back or replaced it after its attempt.
+  /// `Outbox.pending` has the current state.
+  final List<OutboxEntry> failed;
 
   /// How many writes were in the outbox when the flush ended, including
   /// the ones the app added while it ran.
@@ -465,7 +498,7 @@ final class FlushReport {
   @override
   String toString() =>
       'FlushReport(sent: ${sent.length}, dropped: ${dropped.length}, '
-      'waiting: $waiting)';
+      'failed: ${failed.length}, waiting: $waiting)';
 }
 
 /// A write that left the outbox without being delivered, and why.
