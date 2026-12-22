@@ -678,6 +678,120 @@ void main() {
     });
   });
 
+  group('flush with retryNow', () {
+    test('tries a write whose waiting time is not over', () async {
+      var online = false;
+      final outbox = outboxWith(
+        (_) => online ? const SendResult.done() : const SendResult.retry(),
+      );
+      await outbox.add('booking.create', const {});
+      await outbox.flush();
+
+      // Half a second later the connection is back; the write is due in 2 s.
+      online = true;
+      now = start.add(const Duration(milliseconds: 500));
+      expect((await outbox.flush()).waiting, 1);
+      final report = await outbox.flush(retryNow: true);
+
+      expect(requests, ['booking.create', 'booking.create']);
+      expect(report.sent.single.type, 'booking.create');
+      expect(report.isDrained, isTrue);
+    });
+
+    test('counts a failed attempt and waits the next, longer time', () async {
+      final outbox = outboxWith((_) => const SendResult.retry('offline'));
+      await outbox.add('booking.create', const {});
+      await outbox.flush();
+
+      now = start.add(const Duration(milliseconds: 500));
+      final report = await outbox.flush(retryNow: true);
+
+      final kept = (await outbox.pending()).single;
+      expect(report.waiting, 1);
+      expect(kept.attempts, 2);
+      expect(kept.nextAttemptAt, now.add(const Duration(seconds: 4)));
+    });
+
+    test('drops a write after maxAttempts like any other flush', () async {
+      final outbox = outboxWith(
+        (_) => const SendResult.retry('offline'),
+        maxAttempts: 3,
+      );
+      await outbox.add('booking.create', const {});
+
+      await outbox.flush();
+      await outbox.flush(retryNow: true);
+      final report = await outbox.flush(retryNow: true);
+
+      expect(requests, hasLength(3));
+      expect(report.dropped.single.reason, 'Gave up after 3 attempts: offline');
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test(
+      'keeps the order of a lane when its first write fails again',
+      () async {
+        final outbox = outboxWith((_) => const SendResult.retry());
+        await outbox.add('booking.create', const {}, lane: 'booking:1');
+        await outbox.add('booking.cancel', const {}, lane: 'booking:1');
+        await outbox.flush();
+
+        await outbox.flush(retryNow: true);
+
+        expect(requests, ['booking.create', 'booking.create']);
+        expect((await outbox.pending()).map((e) => e.type), [
+          'booking.create',
+          'booking.cancel',
+        ]);
+      },
+    );
+
+    test('tries the waiting write of every lane', () async {
+      var online = false;
+      final outbox = outboxWith(
+        (_) => online ? const SendResult.done() : const SendResult.retry(),
+      );
+      await outbox.add('a1', const {}, lane: 'a');
+      await outbox.add('a2', const {}, lane: 'a');
+      await outbox.add('b1', const {}, lane: 'b');
+      await outbox.flush();
+      requests.clear();
+
+      online = true;
+      final report = await outbox.flush(retryNow: true);
+
+      expect(requests, ['a1', 'a2', 'b1']);
+      expect(report.isDrained, isTrue);
+    });
+
+    test('leaves a flush that is already running as it was started', () async {
+      final answer = Completer<SendResult>();
+      var calls = 0;
+      final outbox = outboxWith(
+        (entry) => entry.type == 'slow' && calls++ == 0
+            ? answer.future
+            : const SendResult.retry(),
+      );
+      await outbox.add('waits', const {}, lane: 'a');
+      await outbox.flush();
+      await outbox.add('slow', const {}, lane: 'b');
+      requests.clear();
+
+      // 'waits' is due in 2 s and is skipped; 'slow' is on its way.
+      final running = outbox.flush();
+      await pumpEventQueue();
+      final asked = outbox.flush(retryNow: true);
+      answer.complete(const SendResult.done());
+
+      expect(asked, same(running));
+      expect((await asked).waiting, 1);
+      expect(requests, ['slow']);
+
+      await outbox.flush(retryNow: true);
+      expect(requests, ['slow', 'waits']);
+    });
+  });
+
   group('nextDue', () {
     test('is null for an empty outbox', () async {
       final outbox = outboxWith((_) => const SendResult.done());
