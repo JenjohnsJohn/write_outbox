@@ -1,0 +1,57 @@
+name: Bug report
+description: A write was sent in the wrong order, twice without a reason, not at all, or at the wrong time.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: write_outbox version
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: store
+    attributes:
+      label: Store
+      options:
+        - InMemoryOutboxStore
+        - FileOutboxStore
+        - My own OutboxStore
+    validations:
+      required: true
+  - type: textarea
+    id: calls
+    attributes:
+      label: The calls, in order
+      description: >-
+        The smallest sequence of `add`, `remove` and `flush` that shows the problem, and what the
+        sender returned for each write. Say which calls overlap (for example an `add` while a
+        flush is running). Passing a fixed `now` and `random` to the outbox makes retry times
+        repeatable.
+      render: dart
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The requests the sender saw, the `FlushReport`, and what `pending()` returned afterwards.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Dart or Flutter version and platform
+      description: Only needed for a problem with the file store.
+      placeholder: "Flutter 3.50, Android 16"
+  - type: markdown
+    attributes:
+      value: Please take customer data out of payloads before you paste them.
