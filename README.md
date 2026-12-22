@@ -80,6 +80,19 @@ for (final dropped in report.dropped) {
 A sender that throws (no connection, timeout) counts as "try again later", so
 the sender only has to handle the responses it understands.
 
+The report also lists the writes that were tried and have to wait for
+another attempt, each with the reason in `lastError`:
+
+```dart
+if (report.failed.isNotEmpty) {
+  // "No connection to the server. Your changes are kept and sent later."
+  print('not sent: ${report.failed.first.lastError}');
+}
+```
+
+`failed` only has the writes this flush tried. The ones behind a failed
+write in its lane were not tried and are not listed; `waiting` counts them.
+
 ### When to call `flush`
 
 The outbox does not watch the network or run timers; the app decides when to
