@@ -290,12 +290,26 @@ final class Outbox {
   ///
   /// A write that [add] merged another one into is sent once, with the
   /// merged payload.
-  Future<FlushReport> flush() => _running ??= _flush().whenComplete(() {
-    _running = null;
-    if (_busyId != null) _settled();
-  });
+  ///
+  /// With [retryNow], writes whose waiting time after a failed attempt is
+  /// not over are tried as well. Use it when the app has a reason to think
+  /// a request will get through now - the connection came back, or the
+  /// user tapped "try again" - and not for the regular triggers, or the
+  /// backoff protects nothing. Such an attempt counts like any other: when
+  /// it fails, the write waits the next, longer time, and it is dropped
+  /// once `maxAttempts` attempts have failed. The order within a lane
+  /// stays as it is.
+  ///
+  /// A flush that is already running is returned as it was started; it
+  /// does not begin to skip waiting times halfway. Await it and call again
+  /// when [FlushReport.waiting] is not zero.
+  Future<FlushReport> flush({bool retryNow = false}) =>
+      _running ??= _flush(retryNow).whenComplete(() {
+        _running = null;
+        if (_busyId != null) _settled();
+      });
 
-  Future<FlushReport> _flush() async {
+  Future<FlushReport> _flush(bool retryNow) async {
     final sent = <OutboxEntry>[];
     final dropped = <DroppedEntry>[];
     final waitingLanes = <String>{};
@@ -318,7 +332,7 @@ final class Outbox {
       }
       if (entry == null || waitingLanes.contains(entry.lane)) continue;
       final due = entry.nextAttemptAt;
-      if (due != null && due.isAfter(_now())) {
+      if (!retryNow && due != null && due.isAfter(_now())) {
         waitingLanes.add(entry.lane);
         continue;
       }

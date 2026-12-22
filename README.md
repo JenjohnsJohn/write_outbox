@@ -94,6 +94,18 @@ deliver. Typical moments:
 Calling `flush` while one is running returns the running one, so these
 triggers can overlap freely.
 
+After a failed attempt a write waits, and a flush leaves it alone until that
+time is over. When the app knows better - the connection just came back, or
+the user tapped "try again" - ask for the waiting writes as well:
+
+```dart
+connection.onRestored.listen((_) => outbox.flush(retryNow: true));
+```
+
+The attempt counts like any other. If it fails, the write waits the next,
+longer time, so a backend that is still down is not asked more often than
+the app has reasons to ask. Keep the plain `flush()` for the other triggers.
+
 `add` and `remove` can be called while a flush runs. A write that is added
 then goes out with the next flush; `FlushReport.waiting` counts it, so
 `isDrained` is only true when the outbox really is empty. A write that is

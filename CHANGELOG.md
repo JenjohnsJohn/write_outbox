@@ -1,3 +1,15 @@
+## 0.6.0
+
+- `flush(retryNow: true)` also tries the writes whose waiting time after a
+  failed attempt is not over. For the moment the app knows a request can get
+  through again: the connection came back, or the user tapped "try again".
+- Such an attempt counts like any other. When it fails the write waits the
+  next, longer time, and it is dropped after `maxAttempts` failed attempts.
+  The order within a lane does not change.
+- A flush that is already running is returned as it was started and does
+  not begin to skip waiting times halfway.
+- `flush()` without the argument behaves as before.
+
 ## 0.5.0
 
 2026-12-21
