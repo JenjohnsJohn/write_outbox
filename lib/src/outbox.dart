@@ -300,6 +300,10 @@ final class Outbox {
   /// once `maxAttempts` attempts have failed. The order within a lane
   /// stays as it is.
   ///
+  /// A waiting time the backend asked for with [SendResult.retryAfter] is
+  /// skipped in the same way, so keep [retryNow] for moments when the
+  /// reason for that answer is likely gone as well.
+  ///
   /// A flush that is already running is returned as it was started; it
   /// does not begin to skip waiting times halfway. Await it and call again
   /// when [FlushReport.waiting] is not zero.
@@ -371,7 +375,7 @@ final class Outbox {
           await _store.remove(entry.id);
           _changed();
           dropped.add(DroppedEntry(entry, reason));
-        case SendRetry(:final reason):
+        case SendRetry(:final reason, :final after):
           final attempts = entry.attempts + 1;
           if (attempts >= maxAttempts) {
             await _store.remove(entry.id);
@@ -384,7 +388,10 @@ final class Outbox {
               ),
             );
           } else {
-            final wait = backoff.delayFor(attempts, random: _random);
+            // The backend may have named a time to stay away. It is a
+            // lower limit: the backoff still applies when it is longer.
+            final ownWait = backoff.delayFor(attempts, random: _random);
+            final wait = after != null && after > ownWait ? after : ownWait;
             final kept = entry.afterFailedAttempt(
               nextAttemptAt: _now().toUtc().add(wait),
               error: reason,
