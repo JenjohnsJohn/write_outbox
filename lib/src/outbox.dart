@@ -14,9 +14,10 @@ import 'send_result.dart';
 /// final report = await outbox.flush();
 /// ```
 ///
-/// [remove] takes a write back before it was delivered. [changes] tells the
-/// app when the list of waiting writes is no longer what it was. A
-/// `coalesce` hook lets a new write join the one that waits in front of it.
+/// [remove] takes a write back before it was delivered, [removeLane] all
+/// writes of a lane. [changes] tells the app when the list of waiting
+/// writes is no longer what it was. A `coalesce` hook lets a new write join
+/// the one that waits in front of it.
 ///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
@@ -177,7 +178,42 @@ final class Outbox {
   /// running then lists it under [FlushReport.sent] or
   /// [FlushReport.dropped] as usual. A failed attempt is not reported,
   /// because the app has already taken the write back.
-  Future<bool> remove(String id) async {
+  Future<bool> remove(String id) async => await _take(id) != null;
+
+  /// Takes every write of [lane] out of the outbox without sending it, and
+  /// returns the writes that were still waiting, oldest first.
+  ///
+  /// Use this when the thing the lane belongs to is gone or no longer the
+  /// user's business - a record that was deleted while its edits were
+  /// still unsent, a draft the user discards - and the app would otherwise
+  /// have to remember the id of every write it made for it:
+  ///
+  /// ```dart
+  /// final unsent = await outbox.removeLane('booking:42');
+  /// ```
+  ///
+  /// Each write is taken back the way [remove] does it, and [changes] fires
+  /// for each. A write of the lane that is being sent at that moment is
+  /// removed and in the list, but its request cannot be called back; the
+  /// [flush] that is running reports it as [remove] describes.
+  ///
+  /// The list is empty when the lane had no writes. A write that is added
+  /// to the lane while this call runs may stay in the outbox: await the
+  /// call before adding to the lane again.
+  Future<List<OutboxEntry>> removeLane(String lane) async {
+    final removed = <OutboxEntry>[];
+    for (final listed in await _store.loadAll()) {
+      if (listed.lane != lane) continue;
+      // Taken one by one, so a write the flush is sending right now gets
+      // the same care as in [remove]. The entry comes from the store at
+      // that moment: the app may have replaced it since the list was read.
+      final taken = await _take(listed.id);
+      if (taken != null && taken.lane == lane) removed.add(taken);
+    }
+    return removed;
+  }
+
+  Future<OutboxEntry?> _take(String id) async {
     // Set before the store is called, for the same reason as in [add]: the
     // flush must not put the write back while it is being removed here.
     if (id == _sendingId) {
@@ -186,8 +222,11 @@ final class Outbox {
     }
     _removing.add(id);
     try {
-      final waiting = (await _store.loadAll()).any((entry) => entry.id == id);
-      if (waiting) {
+      OutboxEntry? waiting;
+      for (final entry in await _store.loadAll()) {
+        if (entry.id == id) waiting = entry;
+      }
+      if (waiting != null) {
         await _store.remove(id);
         _changed();
       }
