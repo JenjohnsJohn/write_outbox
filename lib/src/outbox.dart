@@ -15,9 +15,9 @@ import 'send_result.dart';
 /// ```
 ///
 /// [remove] takes a write back before it was delivered, [removeLane] all
-/// writes of a lane. [changes] tells the app when the list of waiting
-/// writes is no longer what it was. A `coalesce` hook lets a new write join
-/// the one that waits in front of it.
+/// writes of a lane. [pending] and [pendingByLane] say what still waits,
+/// and [changes] tells the app when that is no longer what it was. A
+/// `coalesce` hook lets a new write join the one that waits in front of it.
 ///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
@@ -300,14 +300,57 @@ final class Outbox {
       !_removing.contains(waiting.id);
 
   /// The writes that are still waiting, oldest first.
-  Future<List<OutboxEntry>> pending() => _store.loadAll();
+  ///
+  /// With [lane], only the writes of that lane - what a screen needs to
+  /// show "2 changes of this booking not saved yet" next to one record:
+  ///
+  /// ```dart
+  /// final unsent = await outbox.pending(lane: 'booking:42');
+  /// ```
+  ///
+  /// The list is empty when nothing waits, or nothing in that lane.
+  Future<List<OutboxEntry>> pending({String? lane}) async {
+    final entries = await _store.loadAll();
+    if (lane == null) return entries;
+    return [
+      for (final entry in entries)
+        if (entry.lane == lane) entry,
+    ];
+  }
+
+  /// How many writes wait in each lane.
+  ///
+  /// For a list of records that marks the ones with unsent changes: one
+  /// read of the store instead of one [pending] call per row.
+  ///
+  /// ```dart
+  /// final unsent = await outbox.pendingByLane();
+  /// final count = unsent['booking:42'] ?? 0;
+  /// ```
+  ///
+  /// A lane without writes has no key, so the map is empty when the outbox
+  /// is. The keys are in the order of each lane's oldest write. Writes that
+  /// were added without a lane are counted under
+  /// [OutboxEntry.defaultLane].
+  Future<Map<String, int>> pendingByLane() async {
+    final counts = <String, int>{};
+    for (final entry in await _store.loadAll()) {
+      counts[entry.lane] = (counts[entry.lane] ?? 0) + 1;
+    }
+    return counts;
+  }
 
   /// The earliest time at which [flush] has something to send, or `null`
   /// when the outbox is empty. A time that is not in the future means "now".
-  Future<DateTime?> nextDue() async {
+  ///
+  /// With [lane], the time for that lane alone: when its oldest write is
+  /// tried next, or `null` when the lane has no writes. Use it to show
+  /// "next attempt in 30 seconds" next to one record.
+  Future<DateTime?> nextDue({String? lane}) async {
     final seenLanes = <String>{};
     DateTime? earliest;
     for (final entry in await _store.loadAll()) {
+      if (lane != null && entry.lane != lane) continue;
       // Only the first entry of a lane can be sent next.
       if (!seenLanes.add(entry.lane)) continue;
       final due = entry.nextAttemptAt ?? _now().toUtc();
