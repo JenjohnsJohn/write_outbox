@@ -55,6 +55,9 @@ Future<void> main() async {
     print('  ${failed.type} waits: ${failed.lastError}');
   }
 
+  // What a list of bookings would mark as not saved yet.
+  print('  unsent per booking: ${await outbox.pendingByLane()}');
+
   // What a screen would show next to the bookings while they go out.
   outbox.changes.listen((_) async {
     print('  not saved yet: ${(await outbox.pending()).length}');
