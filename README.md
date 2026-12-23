@@ -411,6 +411,9 @@ CI runs the same steps on the oldest supported SDK and on stable, and a
 second job runs [pana](https://pub.dev/packages/pana) - the analysis behind
 the pub.dev score - and fails when a point is lost.
 
+[CONTRIBUTING.md](CONTRIBUTING.md) says what fits the package, how the
+tests handle time, and what a pull request needs.
+
 ## Licence
 
 MIT - see [LICENSE](LICENSE).
