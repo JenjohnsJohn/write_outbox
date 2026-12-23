@@ -16,6 +16,32 @@ sealed class SendResult {
   /// a timeout or a 5xx response. The entry stays and is tried again later.
   const factory SendResult.retry([String? reason]) = SendRetry;
 
+  /// The attempt failed and the backend said how long to stay away, for
+  /// example with a `Retry-After` header on a 429 or a 503 response. The
+  /// entry stays and is not tried again before [wait] is over.
+  ///
+  /// ```dart
+  /// if (response.statusCode == 429) {
+  ///   final seconds = int.tryParse(response.headers['retry-after'] ?? '');
+  ///   if (seconds != null) {
+  ///     return SendResult.retryAfter(Duration(seconds: seconds), 'HTTP 429');
+  ///   }
+  /// }
+  /// ```
+  ///
+  /// [wait] is a lower limit, not the waiting time itself: the write waits
+  /// the time the outbox's backoff gives or [wait], whichever is longer.
+  /// A [wait] of zero or less is the same as [SendResult.retry].
+  ///
+  /// `Backoff.max` does not shorten [wait]. Limit it in the sender when the
+  /// app should not wait as long as a backend may ask for.
+  ///
+  /// The attempt counts like any other failed one, also towards the
+  /// attempts after which a write is dropped. `Outbox.flush` with
+  /// `retryNow` skips this waiting time as it skips the others.
+  const factory SendResult.retryAfter(Duration wait, [String? reason]) =
+      SendRetry.after;
+
   /// The backend will never accept this write, for example a validation
   /// error or a conflict the app resolves by letting the server win. The
   /// entry is removed and reported as dropped.
@@ -28,13 +54,20 @@ final class SendDone extends SendResult {
   const SendDone();
 }
 
-/// See [SendResult.retry].
+/// See [SendResult.retry] and [SendResult.retryAfter].
 final class SendRetry extends SendResult {
   /// Creates the result.
-  const SendRetry([this.reason]);
+  const SendRetry([this.reason]) : after = null;
+
+  /// Creates the result of [SendResult.retryAfter].
+  const SendRetry.after(Duration this.after, [this.reason]);
 
   /// Why the attempt failed, if known.
   final String? reason;
+
+  /// The time the backend asked the app to stay away, or `null` when it
+  /// named none. See [SendResult.retryAfter].
+  final Duration? after;
 }
 
 /// See [SendResult.discard].

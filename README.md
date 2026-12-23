@@ -21,6 +21,8 @@ the optional file store needs `dart:io` (everything except the web).
   nothing else.
 - **Retry with backoff.** A failed attempt is tried again after 2 s, 4 s,
   8 s ... up to 5 minutes, with jitter. All of it is configurable.
+- **Listens when the backend says "not now".** The sender can pass on a
+  `Retry-After`; the write is then left alone at least that long.
 - **Three outcomes per attempt.** Done, try again later, or never going to
   work - the sender decides, because only it knows what a 409 or a 422 means
   for the app.
@@ -118,6 +120,43 @@ connection.onRestored.listen((_) => outbox.flush(retryNow: true));
 The attempt counts like any other. If it fails, the write waits the next,
 longer time, so a backend that is still down is not asked more often than
 the app has reasons to ask. Keep the plain `flush()` for the other triggers.
+
+### When the backend says how long to wait
+
+A backend that is busy or limits requests often says when to come back: a
+429 or a 503 response with a `Retry-After` header. Pass that on, and the
+write is not tried again before the time is over:
+
+```dart
+send: (entry) async {
+  final response = await api.post('/${entry.type}', body: entry.payload);
+  if (response.statusCode == 429 || response.statusCode == 503) {
+    final seconds = int.tryParse(response.headers['retry-after'] ?? '');
+    if (seconds != null) {
+      return SendResult.retryAfter(
+        Duration(seconds: seconds),
+        'HTTP ${response.statusCode}',
+      );
+    }
+  }
+  // ... the other answers as above
+}
+```
+
+The time is a lower limit. The write waits the backoff or the time the
+backend named, whichever is longer, so a backend that says "1 second" on
+every attempt is still asked less and less often. `nextDue()` returns the
+later time, and the other lanes go on as usual.
+
+Three things to know:
+
+- `Backoff.max` does not shorten the time. If a backend may ask for an hour
+  and the app should not wait that long, limit it in the sender.
+- `Retry-After` can also be a date. The package takes a `Duration`; turning
+  the header into one is the sender's part.
+- `flush(retryNow: true)` skips this waiting time like the others. That
+  suits a user who taps "try again". If the backend still says no, the
+  attempt counts and the write waits again, the longer of the two times.
 
 `add` and `remove` can be called while a flush runs. A write that is added
 then goes out with the next flush; `FlushReport.waiting` counts it, so

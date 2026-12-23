@@ -1,3 +1,19 @@
+## 0.7.0
+
+- `SendResult.retryAfter(wait, [reason])`: the attempt failed and the
+  backend said how long to stay away, for example with `Retry-After` on a
+  429 or a 503 response. The write is not tried again before that time is
+  over.
+- `wait` is a lower limit. The write waits the time the backoff gives or
+  `wait`, whichever is longer, so a backend that answers "1 second" every
+  time is still asked less and less often. `Backoff.max` does not shorten
+  `wait`, and jitter does not move it.
+- The attempt counts like any other failed one: it is in
+  `FlushReport.failed`, it counts towards `maxAttempts`, and
+  `flush(retryNow: true)` skips the waiting time.
+- `SendRetry.after` has the time, or `null` for a plain
+  `SendResult.retry`, which behaves as before.
+
 ## 0.6.0
 
 - `flush(retryNow: true)` also tries the writes whose waiting time after a
