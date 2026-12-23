@@ -261,6 +261,20 @@ may still receive it - the running flush then lists it under `sent` (or
 request. `false` means the write was no longer in the outbox, so it has been
 delivered or dropped before.
 
+When everything that waits for one thing has to go - the booking was deleted
+while its edits were still unsent, the user discards a draft - `removeLane`
+takes back every write of a lane in one call:
+
+```dart
+final unsent = await outbox.removeLane('booking:42');
+```
+
+It returns the writes it took out, oldest first, and an empty list when the
+lane had none. Each one is taken back the way `remove` does it, including the
+one whose request is on its way. Writes in other lanes stay. A write added to
+the lane while the call runs may stay as well, so await the call before
+adding to that lane again.
+
 ### Showing what is not saved yet
 
 ```dart
