@@ -295,6 +295,32 @@ Listeners run after the outbox has moved on, so a listener may call `add`,
 `remove` or `flush` itself. Only changes made through this `Outbox` are
 reported. `close()` ends the stream; the outbox keeps working without it.
 
+For a note next to one record instead of one for the whole app, ask for its
+lane:
+
+```dart
+final unsent = await outbox.pending(lane: 'booking:42');
+// "2 changes of this booking not saved yet"
+final next = await outbox.nextDue(lane: 'booking:42');
+// "next attempt at 09:00:30", or null when the lane has no writes
+```
+
+A list of records that marks the ones with unsent changes would call that
+once per row. `pendingByLane()` reads the store once and returns how many
+writes wait in each lane:
+
+```dart
+final unsent = await outbox.pendingByLane();
+// {'booking:42': 2, 'booking:43': 1}
+final count = unsent['booking:42'] ?? 0;
+```
+
+A lane without writes has no key. The lanes come in the order of their
+oldest write, and writes that were added without a lane are counted under
+`OutboxEntry.defaultLane`. All three read the store at the moment of the
+call; nothing is counted along the way, so they are right after a restart
+as well.
+
 ### A persistent store
 
 `FileOutboxStore` keeps the entries in one file, so writes that were queued
