@@ -13,6 +13,11 @@
   `flush(retryNow: true)` skips the waiting time.
 - `SendRetry.after` has the time, or `null` for a plain
   `SendResult.retry`, which behaves as before.
+- `Outbox.removeLane(lane)` takes every write of a lane out of the outbox
+  without sending it and returns the writes that were still waiting. For a
+  record that is deleted while its edits are unsent, so the app does not
+  have to keep the id of each write. Each write is taken back the way
+  `remove` does it; a request that is on its way cannot be called back.
 
 ## 0.6.0
 
