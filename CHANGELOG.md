@@ -18,6 +18,13 @@
   record that is deleted while its edits are unsent, so the app does not
   have to keep the id of each write. Each write is taken back the way
   `remove` does it; a request that is on its way cannot be called back.
+- `pending(lane: ...)` has the waiting writes of one lane, and
+  `nextDue(lane: ...)` the time that lane is tried next (`null` when it has
+  no writes). For a note next to one record: "2 changes of this booking not
+  saved yet". Without the argument both behave as before.
+- `pendingByLane()` returns how many writes wait in each lane, with one
+  read of the store. For a list that marks the records with unsent changes.
+  A lane without writes has no key.
 
 ## 0.6.0
 
