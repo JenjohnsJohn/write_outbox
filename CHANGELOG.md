@@ -32,6 +32,14 @@
   waits after a failed attempt.
 - With a coalesce hook, two writes are merged only when they have the same
   `expiresAt` or both have none.
+- `Outbox.dropExpired()`: removes the writes that are too old without a
+  flush and returns them as `DroppedEntry` with `expired` set, oldest
+  first. For the time the app is offline and does not flush, so a list of
+  unsent writes does not keep the ones nobody will send. A write whose
+  request is on its way is left alone. A flush that runs at the same time
+  and this call never report the same write twice.
+- `FlushReport.toString()` says how many of the dropped writes were too
+  old: `dropped: 2 (1 expired)`.
 
 ## 0.7.0
 
