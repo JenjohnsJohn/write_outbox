@@ -32,6 +32,9 @@ the optional file store needs `dart:io` (everything except the web).
 - **No silent loss.** A write leaves the outbox only when it was delivered,
   when it is handed back in the flush report with the reason, or when the app
   takes it back itself.
+- **Writes that get too old are not sent.** A write can carry the time
+  until which it is worth sending. After that it is handed back in the
+  flush report and no request is made.
 - **Edits that become one request.** With a coalesce hook, a new write can
   replace or join the write that still waits in front of it, so two edits
   made offline go out as one.
@@ -331,6 +334,51 @@ one whose request is on its way. Writes in other lanes stay. A write added to
 the lane while the call runs may stay as well, so await the call before
 adding to that lane again.
 
+### A write that is only worth sending for a while
+
+Some writes are of no use once a moment has passed: "running 10 minutes
+late" after the booking has started, a seat that was held until 18:00. Sent
+a day later, when the phone is online again, they do harm or at best
+nothing. Give such a write the time:
+
+```dart
+await outbox.add(
+  'booking.late',
+  {'id': 42, 'minutes': 10},
+  lane: 'booking:42',
+  expiresAt: booking.start,
+);
+```
+
+From that time on `flush` removes the write without a request and lists it
+in `report.dropped`, with `expired` set, so the app can tell it from a
+write the backend refused:
+
+```dart
+for (final dropped in report.dropped) {
+  if (dropped.expired) continue; // nobody needs to hear about this one
+  showNotSaved(dropped.entry, dropped.reason);
+}
+```
+
+- It is dropped wherever it stands: behind a write that waits, and while it
+  waits itself after a failed attempt. The writes behind it in the lane go
+  on.
+- The outbox has no timer. Until a flush runs the write is still in
+  `pending()`; `entry.isExpiredAt(DateTime.now())` says which ones a list
+  should no longer show. `nextDue()` takes the time into account, so an app
+  that flushes at `nextDue()` drops the write on time.
+- A request that started before that time is not called back, and its
+  answer counts as usual.
+- The time is saved with the write (`expiresAt` in `toJson`), so it holds
+  after a restart. A file written by an earlier version has no such times
+  and is read as before.
+- Replacing a write by its `id` replaces the time too, also with none.
+- With a coalesce hook, two writes are merged only when they have the same
+  time or both have none. The hook is not asked otherwise.
+
+A write without `expiresAt` never gets too old.
+
 ### Showing what is not saved yet
 
 ```dart
@@ -480,6 +528,11 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   lane of a waiting write are what the app and the backend know it by, so a
   merge may not change them. A write that may have reached the backend is
   not merged into at all: a new request is cheaper than a lost edit.
+- **A write knows its own last moment.** One age limit for the whole outbox
+  would be wrong for most writes: an edit of a profile is good next week, a
+  "running late" is not good in an hour. So the time is given per write,
+  and it is a point in time and not a duration, because that is what the
+  app knows ("until the booking starts").
 - **No connectivity plugin, no timers.** "Online" according to the OS does not
   mean the backend is reachable, and background execution differs per
   platform. The package stays pure Dart and leaves the trigger to the app.
