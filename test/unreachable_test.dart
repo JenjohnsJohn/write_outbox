@@ -372,6 +372,8 @@ final class _HeldStore implements OutboxStore {
 
   Completer<void>? holdNextLoad;
 
+  bool _taken = false;
+
   @override
   Future<List<OutboxEntry>> loadAll() async {
     final hold = holdNextLoad;
@@ -383,8 +385,6 @@ final class _HeldStore implements OutboxStore {
     }
     return _inner.loadAll();
   }
-
-  bool _taken = false;
 
   @override
   Future<void> put(OutboxEntry entry) => _inner.put(entry);
