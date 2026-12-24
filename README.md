@@ -26,6 +26,9 @@ the optional file store needs `dart:io` (everything except the web).
 - **Three outcomes per attempt.** Done, try again later, or never going to
   work - the sender decides, because only it knows what a 409 or a 422 means
   for the app.
+- **No connection is not a failed attempt.** A sender that knows the request
+  never got to the backend has a fourth answer. The write keeps its
+  attempts, and the flush stops there and does not fail once per lane.
 - **No silent loss.** A write leaves the outbox only when it was delivered,
   when it is handed back in the flush report with the reason, or when the app
   takes it back itself.
@@ -80,7 +83,9 @@ for (final dropped in report.dropped) {
 ```
 
 A sender that throws (no connection, timeout) counts as "try again later", so
-the sender only has to handle the responses it understands.
+the sender only has to handle the responses it understands. A sender that
+can tell a missing connection from the rest has a better answer for it, see
+[When there is no connection at all](#when-there-is-no-connection-at-all).
 
 The report also lists the writes that were tried and have to wait for
 another attempt, each with the reason in `lastError`:
@@ -157,6 +162,57 @@ Three things to know:
 - `flush(retryNow: true)` skips this waiting time like the others. That
   suits a user who taps "try again". If the backend still says no, the
   attempt counts and the write waits again, the longer of the two times.
+
+### When there is no connection at all
+
+`SendResult.retry` is for a backend that answered badly or not in time. Each
+such attempt counts, and after `maxAttempts` of them the write is dropped -
+right for a request that keeps failing, wrong for a phone that spent the day
+without a signal. When the request did not get as far as the backend, say
+so:
+
+```dart
+send: (entry) async {
+  final Response response;
+  try {
+    response = await api.post('/${entry.type}', body: entry.payload);
+  } on SocketException catch (error) {
+    // No network, host not found, connection refused. (dart:io; on the
+    // web the HTTP client reports a failed request in its own way.)
+    return SendResult.unreachable(error.message);
+  }
+  // ... the answers as above
+}
+```
+
+The outbox then does three things differently:
+
+- **The attempt is not counted.** The write stays exactly as it was: same
+  `attempts`, same `nextAttemptAt`, same `lastError`. It can be offline for
+  a week and still has every attempt left.
+- **The flush stops.** The writes of the other lanes would fail the same
+  way, so they are not tried - one request that fails fast instead of one
+  per lane. What the flush did before that point is in the report as usual.
+- **The report says so.** `report.unreachable` is `true` and
+  `report.unreachableReason` has the text the sender gave.
+
+```dart
+final report = await outbox.flush();
+if (report.unreachable) {
+  // "You are offline. Your changes are sent when you are back."
+}
+```
+
+Two things to know:
+
+- Because nothing about the write changes, `nextDue()` still says it is due
+  now. Do not answer `unreachable` with another flush at once, or with a
+  timer on `nextDue()`: flush again when the connection is back, or when
+  the app returns to the foreground.
+- Use it only when the backend cannot have received the request. After a
+  timeout nobody knows whether it did, so a timeout stays a
+  `SendResult.retry` - and a sender that throws still counts as one,
+  because the outbox cannot tell a dead connection from a bug.
 
 `add` and `remove` can be called while a flush runs. A write that is added
 then goes out with the next flush; `FlushReport.waiting` counts it, so
@@ -399,6 +455,11 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
 - **The sender classifies failures, the outbox does not.** Whether a 409 means
   "drop it, the server wins" or "ask the user" is a product decision. The
   outbox only needs to know one of three things: done, later, never.
+- **"Unreachable" is the sender's word, not a guess.** A thrown exception
+  could be a missing connection or a bug, and an attempt that is never
+  counted would keep a broken write in its lane for good. So an exception
+  counts as a failed attempt, and only a sender that says `unreachable`
+  gets the free pass.
 - **Head-of-line blocking is per lane.** One global queue is safe but lets a
   single stuck write freeze everything; no ordering at all breaks
   create-then-update. Lanes let the app say which writes depend on each other.
