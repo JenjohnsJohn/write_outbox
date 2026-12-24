@@ -16,7 +16,8 @@ import 'send_result.dart';
 ///
 /// [remove] takes a write back before it was delivered, [removeLane] all
 /// writes of a lane. A write that was added with `expiresAt` is dropped
-/// instead of sent once that time has come. [pending] and [pendingByLane]
+/// instead of sent once that time has come - by [flush], or by
+/// [dropExpired] while the app does not flush. [pending] and [pendingByLane]
 /// say what still waits, and [changes] tells the app when that is no longer
 /// what it was. A `coalesce` hook lets a new write join the one that waits
 /// in front of it.
@@ -85,6 +86,13 @@ final class Outbox {
   int _flushSteps = 0;
   final List<String> _removing = [];
   final Map<String, Future<void>> _merging = {};
+
+  // The ids of writes that are being removed because they are too old, by
+  // the flush or by [dropExpired], so each is reported by one of them only.
+  // [_puts] moves each time a write is handed to the store: a list that
+  // was read across that may show a write the app has replaced since.
+  final Set<String> _expiring = {};
+  int _puts = 0;
   Future<void> _lastCoalescingAdd = Future.value();
 
   /// Fires each time the writes in the outbox have changed.
@@ -157,8 +165,9 @@ final class Outbox {
   ///
   /// From that time on [flush] removes the write without a request and
   /// lists it in [FlushReport.dropped] with [DroppedEntry.expired]. The
-  /// outbox has no timer: until a flush runs, the write is still in
-  /// [pending]; [OutboxEntry.isExpiredAt] tells which ones are too old. A
+  /// outbox has no timer: until a flush or [dropExpired] runs, the write
+  /// is still in [pending]; [OutboxEntry.isExpiredAt] tells which ones are
+  /// too old. A
   /// request that started before that time is not called back. Replacing a
   /// write by its [id] replaces its [expiresAt] as well, also with none.
   Future<OutboxEntry> add(
@@ -184,6 +193,7 @@ final class Outbox {
       _replacedWhileSending = true;
       _removedWhileSending = false;
     }
+    _puts++;
     await _store.put(entry);
     _changed();
     return entry;
@@ -237,6 +247,80 @@ final class Outbox {
     return removed;
   }
 
+  /// Removes every write whose `expiresAt` has come, without a request, and
+  /// returns them, oldest first.
+  ///
+  /// [flush] does this on its way, so an app that flushes regularly never
+  /// needs it. It is for the time the app does not flush - the device is
+  /// offline and the app waits for the connection - and a screen that shows
+  /// what is not saved yet would otherwise keep listing writes nobody is
+  /// going to send:
+  ///
+  /// ```dart
+  /// for (final gone in await outbox.dropExpired()) {
+  ///   // "Your note 'running late' was not sent in time."
+  /// }
+  /// ```
+  ///
+  /// Each write comes back the way [FlushReport.dropped] lists it, with
+  /// [DroppedEntry.expired] set, so one piece of code can handle both. The
+  /// writes behind it in its lane are no longer held back, and [changes]
+  /// fires once for each write that was removed. The list is empty when no
+  /// write was too old.
+  ///
+  /// A write whose request is on its way at that moment is left alone: the
+  /// answer decides, and when the attempt fails the next [flush] drops it.
+  /// A write is reported once - when a flush runs at the same time, each
+  /// write that is too old is in that flush's report or in this list, not
+  /// in both.
+  ///
+  /// An error of the store is passed on. The writes it did remove before
+  /// are gone then, and [changes] fires once.
+  Future<List<DroppedEntry>> dropExpired() async {
+    while (true) {
+      final steps = _flushSteps;
+      final puts = _puts;
+      final entries = await _store.loadAll();
+      // The flush moved on or a write was saved while the list was read:
+      // it may show a write that is gone or has been replaced by now.
+      if (steps != _flushSteps || puts != _puts) continue;
+      // No await from here until every removal is with the store.
+      final time = _now();
+      final expired = [
+        for (final entry in entries)
+          if (entry.isExpiredAt(time) &&
+              entry.id != _busyId &&
+              !_expiring.contains(entry.id) &&
+              !_removing.contains(entry.id))
+            entry,
+      ];
+      if (expired.isEmpty) return const [];
+      final ids = [for (final entry in expired) entry.id];
+      _expiring.addAll(ids);
+      try {
+        await Future.wait([for (final id in ids) _store.remove(id)]);
+      } catch (_) {
+        // Some of the writes may be gone all the same.
+        _changed();
+        rethrow;
+      } finally {
+        _expiring.removeAll(ids);
+      }
+      final dropped = <DroppedEntry>[];
+      for (final entry in expired) {
+        _changed();
+        dropped.add(_expiredDrop(entry));
+      }
+      return dropped;
+    }
+  }
+
+  static DroppedEntry _expiredDrop(OutboxEntry entry) => DroppedEntry(
+    entry,
+    'Expired at ${entry.expiresAt!.toUtc().toIso8601String()}',
+    expired: true,
+  );
+
   Future<OutboxEntry?> _take(String id) async {
     // Set before the store is called, for the same reason as in [add]: the
     // flush must not put the write back while it is being removed here.
@@ -286,6 +370,7 @@ final class Outbox {
           ? null
           : _coalesce!(waiting, added);
       if (waiting == null || payload == null) {
+        _puts++;
         await _store.put(added);
         _changed();
         return added;
@@ -304,6 +389,7 @@ final class Outbox {
       final saved = Completer<void>();
       _merging[merged.id] = saved.future;
       try {
+        _puts++;
         await _store.put(merged);
       } finally {
         unawaited(_merging.remove(merged.id));
@@ -320,11 +406,12 @@ final class Outbox {
   // is on its way, one that was tried before, and one the app is taking
   // back at this moment. Two writes that are worth sending until different
   // times stay two requests, so neither is dropped or kept by the other's
-  // time.
+  // time. Nothing joins a write that is being removed as too old.
   bool _canMergeInto(OutboxEntry waiting, OutboxEntry added) =>
       waiting.attempts == 0 &&
       waiting.id != _busyId &&
       !_removing.contains(waiting.id) &&
+      !_expiring.contains(waiting.id) &&
       _sameInstant(waiting.expiresAt, added.expiresAt);
 
   static bool _sameInstant(DateTime? a, DateTime? b) =>
@@ -477,16 +564,18 @@ final class Outbox {
       }
       if (entry == null) continue;
       if (entry.isExpiredAt(_now())) {
+        // [dropExpired] is removing this write and reports it.
+        if (_expiring.contains(entry.id)) continue;
         // Too old to be of use: no request, and nothing to wait for.
-        await _store.remove(entry.id);
+        _expiring.add(entry.id);
+        _flushSteps++;
+        try {
+          await _store.remove(entry.id);
+        } finally {
+          _expiring.remove(entry.id);
+        }
         _changed();
-        dropped.add(
-          DroppedEntry(
-            entry,
-            'Expired at ${entry.expiresAt!.toUtc().toIso8601String()}',
-            expired: true,
-          ),
-        );
+        dropped.add(_expiredDrop(entry));
         continue;
       }
       if (waitingLanes.contains(entry.lane)) continue;
@@ -695,10 +784,13 @@ final class FlushReport {
   bool get isDrained => waiting == 0;
 
   @override
-  String toString() =>
-      'FlushReport(sent: ${sent.length}, dropped: ${dropped.length}, '
-      'failed: ${failed.length}, waiting: $waiting'
-      '${unreachable ? ', unreachable' : ''})';
+  String toString() {
+    final expired = dropped.where((entry) => entry.expired).length;
+    return 'FlushReport(sent: ${sent.length}, dropped: ${dropped.length}'
+        '${expired == 0 ? '' : ' ($expired expired)'}, '
+        'failed: ${failed.length}, waiting: $waiting'
+        '${unreachable ? ', unreachable' : ''})';
+  }
 }
 
 /// A write that left the outbox without being delivered, and why.
@@ -713,6 +805,7 @@ final class DroppedEntry {
   final String reason;
 
   /// Whether the write was dropped because its [OutboxEntry.expiresAt] had
-  /// come. No request was made for it in that flush.
+  /// come. No request was made for it in that flush or by
+  /// `Outbox.dropExpired`.
   final bool expired;
 }
