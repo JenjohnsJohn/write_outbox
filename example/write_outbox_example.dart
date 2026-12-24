@@ -48,6 +48,13 @@ Future<void> main() async {
     'start': '2026-12-10T14:00:00Z',
   }, lane: 'booking:42');
   await outbox.add('booking.create', {'id': 43}, lane: 'booking:43');
+  // Only worth sending until the booking starts - and that was long ago.
+  await outbox.add(
+    'booking.late',
+    {'id': 42, 'minutes': 10},
+    lane: 'booking:42',
+    expiresAt: DateTime.utc(2026, 12, 10, 9),
+  );
 
   final offline = await outbox.flush();
   print('Offline: $offline');
@@ -68,7 +75,8 @@ Future<void> main() async {
   final report = await outbox.flush();
   print('Online:  $report');
   for (final dropped in report.dropped) {
-    print('  dropped ${dropped.entry.type}: ${dropped.reason}');
+    final why = dropped.expired ? 'too old' : dropped.reason;
+    print('  dropped ${dropped.entry.type}: $why');
   }
 
   await outbox.close();

@@ -14,6 +14,7 @@ final class OutboxEntry {
     this.attempts = 0,
     this.nextAttemptAt,
     this.lastError,
+    this.expiresAt,
   });
 
   /// Reads an entry written by [toJson].
@@ -52,6 +53,15 @@ final class OutboxEntry {
             other,
           ),
         },
+        // Files written before 0.8.0 have no such key.
+        expiresAt: switch (json['expiresAt']) {
+          null => null,
+          final String value => DateTime.parse(value),
+          final other => throw FormatException(
+            'expiresAt is not a string',
+            other,
+          ),
+        },
       );
     }
     throw FormatException('Not an outbox entry', json);
@@ -86,6 +96,17 @@ final class OutboxEntry {
   /// Why the last attempt failed, if one did.
   final String? lastError;
 
+  /// The time (UTC) from which this write is no longer worth sending, or
+  /// `null` when it never gets too old. See `Outbox.add`.
+  final DateTime? expiresAt;
+
+  /// Whether this write is too old to be sent at [time]: it has an
+  /// [expiresAt] and [time] is not before it.
+  bool isExpiredAt(DateTime time) {
+    final end = expiresAt;
+    return end != null && !time.isBefore(end);
+  }
+
   /// A copy of this entry after a failed attempt.
   OutboxEntry afterFailedAttempt({
     required DateTime nextAttemptAt,
@@ -99,6 +120,7 @@ final class OutboxEntry {
     attempts: attempts + 1,
     nextAttemptAt: nextAttemptAt,
     lastError: error,
+    expiresAt: expiresAt,
   );
 
   /// A JSON-encodable form of this entry, as long as [payload] is.
@@ -111,6 +133,7 @@ final class OutboxEntry {
     'attempts': attempts,
     'nextAttemptAt': nextAttemptAt?.toUtc().toIso8601String(),
     'lastError': lastError,
+    'expiresAt': expiresAt?.toUtc().toIso8601String(),
   };
 
   @override

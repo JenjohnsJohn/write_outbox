@@ -18,6 +18,20 @@
 - A sender that throws counts as `retry`, as before.
 - `SendResult` has a new subtype, `SendUnreachable`. Code that switches over
   every subtype of a `SendResult` needs a case for it.
+- `add(..., expiresAt: time)`: a write that is only worth sending until a
+  point in time, for example "running late" until the booking starts. From
+  that time on `flush` removes it without a request, wherever it stands in
+  its lane, and lists it in `FlushReport.dropped` with the new
+  `DroppedEntry.expired`.
+- `OutboxEntry.expiresAt` has the time and `isExpiredAt(time)` the answer
+  for a list that shows what waits. `toJson` writes the time, and
+  `fromJson` reads entries without it, so a file of an earlier version
+  loads as before. A store that saves the fields in columns of its own
+  needs one for `expiresAt`.
+- `nextDue()` is the `expiresAt` of a write that gets too old while it
+  waits after a failed attempt.
+- With a coalesce hook, two writes are merged only when they have the same
+  `expiresAt` or both have none.
 
 ## 0.7.0
 
