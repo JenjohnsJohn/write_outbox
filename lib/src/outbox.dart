@@ -343,6 +343,10 @@ final class Outbox {
   /// The earliest time at which [flush] has something to send, or `null`
   /// when the outbox is empty. A time that is not in the future means "now".
   ///
+  /// A flush that ended with [FlushReport.unreachable] changed nothing, so
+  /// this still says "now" afterwards. Do not answer that with another
+  /// flush at once; wait for the connection.
+  ///
   /// With [lane], the time for that lane alone: when its oldest write is
   /// tried next, or `null` when the lane has no writes. Use it to show
   /// "next attempt in 30 seconds" next to one record.
@@ -389,6 +393,10 @@ final class Outbox {
   /// A flush that is already running is returned as it was started; it
   /// does not begin to skip waiting times halfway. Await it and call again
   /// when [FlushReport.waiting] is not zero.
+  ///
+  /// When the sender answers [SendResult.unreachable], the flush ends with
+  /// that write: it is kept as it was, the lanes behind it are not tried,
+  /// and [FlushReport.unreachable] is `true`.
   Future<FlushReport> flush({bool retryNow = false}) =>
       _running ??= _flush(retryNow).whenComplete(() {
         _running = null;
@@ -400,6 +408,8 @@ final class Outbox {
     final dropped = <DroppedEntry>[];
     final failed = <OutboxEntry>[];
     final waitingLanes = <String>{};
+    var unreachable = false;
+    String? unreachableReason;
 
     for (final listed in await _store.loadAll()) {
       if (waitingLanes.contains(listed.lane)) continue;
@@ -431,6 +441,17 @@ final class Outbox {
       _removedWhileSending = false;
       final result = await _attempt(entry);
       _sendingId = null;
+      if (result is SendUnreachable) {
+        // The request did not get to the backend, so nothing about the
+        // write changes: no attempt is counted and no waiting time set.
+        // What the app did meanwhile stands as it is - a replaced write is
+        // in the store in its new version, a removed one is gone. The
+        // other lanes would run into the same wall, so the flush ends.
+        _settled();
+        unreachable = true;
+        unreachableReason = result.reason;
+        break;
+      }
       if (_replacedWhileSending) {
         // The app replaced this write while it was on its way. The result
         // belongs to the old version; the new one has not been sent, so it
@@ -449,6 +470,9 @@ final class Outbox {
       }
 
       switch (result) {
+        case SendUnreachable():
+          // Not reached: the flush ended above.
+          break;
         case SendDone():
           await _store.remove(entry.id);
           _changed();
@@ -495,6 +519,8 @@ final class Outbox {
       dropped: dropped,
       failed: failed,
       waiting: waiting,
+      unreachable: unreachable,
+      unreachableReason: unreachableReason,
     );
   }
 
@@ -542,6 +568,8 @@ final class FlushReport {
     required this.dropped,
     required this.waiting,
     this.failed = const [],
+    this.unreachable = false,
+    this.unreachableReason,
   });
 
   /// The writes the backend accepted.
@@ -569,13 +597,33 @@ final class FlushReport {
   ///
   /// Not in this list: the writes behind a failed one in its lane (they
   /// were not tried), a write that failed for the last time (it is in
-  /// [dropped]), and a write the app replaced or took back while its
-  /// request was on its way.
+  /// [dropped]), a write the app replaced or took back while its request
+  /// was on its way, and the write a flush stopped at, see [unreachable].
   ///
   /// The list says what this flush did, not what the outbox holds now: the
   /// app may have taken a write back or replaced it after its attempt.
   /// `Outbox.pending` has the current state.
   final List<OutboxEntry> failed;
+
+  /// Whether the flush ended early because the sender answered
+  /// [SendResult.unreachable]: the backend could not be reached at all.
+  ///
+  /// The write that got this answer is not in [failed] - it was not
+  /// changed - and the lanes behind it were not tried. [sent], [dropped]
+  /// and [failed] have what the flush did before it stopped.
+  ///
+  /// ```dart
+  /// final report = await outbox.flush();
+  /// if (report.unreachable) {
+  ///   // "You are offline. Your changes are sent when you are back."
+  ///   // Flush again when the connection returns, not on a timer.
+  /// }
+  /// ```
+  final bool unreachable;
+
+  /// The reason the sender gave with [SendResult.unreachable], or `null`
+  /// when it gave none or the flush did not end that way.
+  final String? unreachableReason;
 
   /// How many writes were in the outbox when the flush ended, including
   /// the ones the app added while it ran.
@@ -587,7 +635,8 @@ final class FlushReport {
   @override
   String toString() =>
       'FlushReport(sent: ${sent.length}, dropped: ${dropped.length}, '
-      'failed: ${failed.length}, waiting: $waiting)';
+      'failed: ${failed.length}, waiting: $waiting'
+      '${unreachable ? ', unreachable' : ''})';
 }
 
 /// A write that left the outbox without being delivered, and why.
