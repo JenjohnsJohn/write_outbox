@@ -1,3 +1,24 @@
+## 0.8.0
+
+- `SendResult.unreachable([reason])`: the request did not get as far as the
+  backend - no connection, host not found, connection refused. Until now a
+  sender could only answer `retry`, and a phone that stayed offline long
+  enough used up `maxAttempts` and lost the write.
+- The write stays exactly as it was: the attempt is not counted, and
+  `nextAttemptAt` and `lastError` keep their values. `changes` does not
+  fire.
+- The flush ends at that write. The lanes behind it are not tried, so an
+  offline flush makes one request and not one per lane.
+- `FlushReport.unreachable` is `true` for such a flush and
+  `FlushReport.unreachableReason` has the sender's text; `toString()` names
+  it. `sent`, `dropped` and `failed` have what the flush did before it
+  stopped. The constructor's two new arguments are optional.
+- `nextDue()` still says such a write is due. Flush again when the
+  connection is back, not at once.
+- A sender that throws counts as `retry`, as before.
+- `SendResult` has a new subtype, `SendUnreachable`. Code that switches over
+  every subtype of a `SendResult` needs a case for it.
+
 ## 0.7.0
 
 - `SendResult.retryAfter(wait, [reason])`: the attempt failed and the

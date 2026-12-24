@@ -2,7 +2,9 @@ import 'outbox_entry.dart';
 
 /// Sends one entry to the backend and says how it went.
 ///
-/// An exception thrown by a sender counts as [SendResult.retry].
+/// An exception thrown by a sender counts as [SendResult.retry]: the outbox
+/// cannot tell a missing connection from a bug. A sender that can, returns
+/// [SendResult.unreachable] for the first.
 typedef OutboxSender = Future<SendResult> Function(OutboxEntry entry);
 
 /// What happened to one attempt, and therefore what the outbox does next.
@@ -42,6 +44,35 @@ sealed class SendResult {
   const factory SendResult.retryAfter(Duration wait, [String? reason]) =
       SendRetry.after;
 
+  /// The request did not get as far as the backend: the device has no
+  /// connection, the host name could not be resolved, the connection was
+  /// refused. The entry stays exactly as it was, and the flush stops.
+  ///
+  /// ```dart
+  /// try {
+  ///   response = await api.post('/${entry.type}', body: entry.payload);
+  /// } on SocketException catch (error) {
+  ///   return SendResult.unreachable(error.message);
+  /// }
+  /// ```
+  ///
+  /// Different from [SendResult.retry] in three ways:
+  ///
+  /// - The attempt is not counted. A phone that is offline for a day does
+  ///   not use up the attempts after which a write is dropped.
+  /// - No waiting time is set. The write is due as before, so the first
+  ///   flush after the connection is back sends it.
+  /// - The flush ends there. The writes of the other lanes would fail the
+  ///   same way and are not tried; `FlushReport.unreachable` is `true`.
+  ///
+  /// Use it only when the backend cannot have received the request. After
+  /// a timeout nobody knows that, so a timeout is a [SendResult.retry].
+  ///
+  /// Nothing about the write changes, so `Outbox.nextDue` still says it is
+  /// due. Do not flush again right away: wait until the app has a reason
+  /// to think the backend can be reached.
+  const factory SendResult.unreachable([String? reason]) = SendUnreachable;
+
   /// The backend will never accept this write, for example a validation
   /// error or a conflict the app resolves by letting the server win. The
   /// entry is removed and reported as dropped.
@@ -68,6 +99,15 @@ final class SendRetry extends SendResult {
   /// The time the backend asked the app to stay away, or `null` when it
   /// named none. See [SendResult.retryAfter].
   final Duration? after;
+}
+
+/// See [SendResult.unreachable].
+final class SendUnreachable extends SendResult {
+  /// Creates the result.
+  const SendUnreachable([this.reason]);
+
+  /// Why the backend could not be reached, if known.
+  final String? reason;
 }
 
 /// See [SendResult.discard].
