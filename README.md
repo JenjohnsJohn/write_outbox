@@ -33,8 +33,9 @@ the optional file store needs `dart:io` (everything except the web).
   when it is handed back in the flush report with the reason, or when the app
   takes it back itself.
 - **Writes that get too old are not sent.** A write can carry the time
-  until which it is worth sending. After that it is handed back in the
-  flush report and no request is made.
+  until which it is worth sending. After that it is handed back - in the
+  flush report, or by `dropExpired()` while the app is offline - and no
+  request is made.
 - **Edits that become one request.** With a coalesce hook, a new write can
   replace or join the write that still waits in front of it, so two edits
   made offline go out as one.
@@ -368,6 +369,8 @@ for (final dropped in report.dropped) {
   `pending()`; `entry.isExpiredAt(DateTime.now())` says which ones a list
   should no longer show. `nextDue()` takes the time into account, so an app
   that flushes at `nextDue()` drops the write on time.
+- While the app does not flush - it is offline and waits for the
+  connection - `dropExpired()` does the same without a request, see below.
 - A request that started before that time is not called back, and its
   answer counts as usual.
 - The time is saved with the write (`expiresAt` in `toJson`), so it holds
@@ -378,6 +381,22 @@ for (final dropped in report.dropped) {
   time or both have none. The hook is not asked otherwise.
 
 A write without `expiresAt` never gets too old.
+
+An app that is offline has no reason to flush, and then nothing drops the
+writes that got too old in the meantime: the "not saved yet" list keeps
+showing them. `dropExpired()` removes them without a flush and without a
+request:
+
+```dart
+for (final gone in await outbox.dropExpired()) {
+  showNotSentInTime(gone.entry);
+}
+```
+
+It returns what `report.dropped` would have listed, oldest first, each with
+`expired` set, and `changes` fires for each. A write whose request is on
+its way is left alone; its answer decides. When a flush runs at the same
+moment, a write is in the flush report or in this list, never in both.
 
 ### Showing what is not saved yet
 
