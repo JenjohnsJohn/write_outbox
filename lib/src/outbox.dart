@@ -15,9 +15,11 @@ import 'send_result.dart';
 /// ```
 ///
 /// [remove] takes a write back before it was delivered, [removeLane] all
-/// writes of a lane. [pending] and [pendingByLane] say what still waits,
-/// and [changes] tells the app when that is no longer what it was. A
-/// `coalesce` hook lets a new write join the one that waits in front of it.
+/// writes of a lane. A write that was added with `expiresAt` is dropped
+/// instead of sent once that time has come. [pending] and [pendingByLane]
+/// say what still waits, and [changes] tells the app when that is no longer
+/// what it was. A `coalesce` hook lets a new write join the one that waits
+/// in front of it.
 ///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
@@ -139,11 +141,32 @@ final class Outbox {
   /// that is returned is then that write with its new payload: it has the
   /// earlier id, and [remove] with that id takes back both. See
   /// [OutboxCoalescer] for when the hook is asked.
+  ///
+  /// With [expiresAt], the write is only worth sending before that time: a
+  /// "running 10 minutes late" for a booking is of no use to anyone once
+  /// the booking has started.
+  ///
+  /// ```dart
+  /// await outbox.add(
+  ///   'booking.late',
+  ///   {'id': 42, 'minutes': 10},
+  ///   lane: 'booking:42',
+  ///   expiresAt: booking.start,
+  /// );
+  /// ```
+  ///
+  /// From that time on [flush] removes the write without a request and
+  /// lists it in [FlushReport.dropped] with [DroppedEntry.expired]. The
+  /// outbox has no timer: until a flush runs, the write is still in
+  /// [pending]; [OutboxEntry.isExpiredAt] tells which ones are too old. A
+  /// request that started before that time is not called back. Replacing a
+  /// write by its [id] replaces its [expiresAt] as well, also with none.
   Future<OutboxEntry> add(
     String type,
     Map<String, Object?> payload, {
     String lane = OutboxEntry.defaultLane,
     String? id,
+    DateTime? expiresAt,
   }) async {
     final entry = OutboxEntry(
       id: id ?? _newId(),
@@ -151,6 +174,7 @@ final class Outbox {
       payload: Map.unmodifiable(payload),
       createdAt: _now().toUtc(),
       lane: lane,
+      expiresAt: expiresAt?.toUtc(),
     );
     if (_coalesce != null && id == null) return _addOrMerge(entry);
     // Set before the store is called: the answer to the request may arrive
@@ -258,7 +282,7 @@ final class Outbox {
       }
       // No await from here until the store is called: the checks below
       // have to hold at the moment the merged write is handed over.
-      final payload = waiting == null || !_canMergeInto(waiting)
+      final payload = waiting == null || !_canMergeInto(waiting, added)
           ? null
           : _coalesce!(waiting, added);
       if (waiting == null || payload == null) {
@@ -273,6 +297,7 @@ final class Outbox {
         payload: Map.unmodifiable(payload),
         createdAt: waiting.createdAt,
         lane: waiting.lane,
+        expiresAt: waiting.expiresAt,
       );
       // The flush waits for this before it sends the write, so it cannot
       // send the old payload and then remove the new one.
@@ -293,11 +318,17 @@ final class Outbox {
 
   // A write the backend may already have seen keeps its payload: one that
   // is on its way, one that was tried before, and one the app is taking
-  // back at this moment.
-  bool _canMergeInto(OutboxEntry waiting) =>
+  // back at this moment. Two writes that are worth sending until different
+  // times stay two requests, so neither is dropped or kept by the other's
+  // time.
+  bool _canMergeInto(OutboxEntry waiting, OutboxEntry added) =>
       waiting.attempts == 0 &&
       waiting.id != _busyId &&
-      !_removing.contains(waiting.id);
+      !_removing.contains(waiting.id) &&
+      _sameInstant(waiting.expiresAt, added.expiresAt);
+
+  static bool _sameInstant(DateTime? a, DateTime? b) =>
+      a == null || b == null ? a == b : a.isAtSameMomentAs(b);
 
   /// The writes that are still waiting, oldest first.
   ///
@@ -350,6 +381,10 @@ final class Outbox {
   /// With [lane], the time for that lane alone: when its oldest write is
   /// tried next, or `null` when the lane has no writes. Use it to show
   /// "next attempt in 30 seconds" next to one record.
+  ///
+  /// A write that waits after a failed attempt and gets too old before its
+  /// waiting time is over is due at its [OutboxEntry.expiresAt]: the flush
+  /// at that time drops it, and the lane behind it can go on.
   Future<DateTime?> nextDue({String? lane}) async {
     final seenLanes = <String>{};
     DateTime? earliest;
@@ -357,7 +392,9 @@ final class Outbox {
       if (lane != null && entry.lane != lane) continue;
       // Only the first entry of a lane can be sent next.
       if (!seenLanes.add(entry.lane)) continue;
-      final due = entry.nextAttemptAt ?? _now().toUtc();
+      var due = entry.nextAttemptAt ?? _now().toUtc();
+      final end = entry.expiresAt;
+      if (end != null && end.isBefore(due)) due = end;
       if (earliest == null || due.isBefore(earliest)) earliest = due;
     }
     return earliest;
@@ -397,6 +434,13 @@ final class Outbox {
   /// When the sender answers [SendResult.unreachable], the flush ends with
   /// that write: it is kept as it was, the lanes behind it are not tried,
   /// and [FlushReport.unreachable] is `true`.
+  ///
+  /// A write whose `expiresAt` has come is removed without a request,
+  /// wherever it stands in its lane and whether or not it waits after a
+  /// failed attempt. It is in [FlushReport.dropped] with
+  /// [DroppedEntry.expired]. A flush that ended early with
+  /// [FlushReport.unreachable] has not looked at the writes behind the one
+  /// it stopped at.
   Future<FlushReport> flush({bool retryNow = false}) =>
       _running ??= _flush(retryNow).whenComplete(() {
         _running = null;
@@ -412,7 +456,11 @@ final class Outbox {
     String? unreachableReason;
 
     for (final listed in await _store.loadAll()) {
-      if (waitingLanes.contains(listed.lane)) continue;
+      // A write that is too old is dropped even when its lane waits; the
+      // others in a waiting lane are not looked at again.
+      if (waitingLanes.contains(listed.lane) && !listed.isExpiredAt(_now())) {
+        continue;
+      }
       // The list was read when the flush started. While earlier requests
       // were running the app may have replaced this write or taken it
       // back, so the version to send is the one in the store now.
@@ -427,7 +475,21 @@ final class Outbox {
         await saving;
         entry = await _current(listed.id);
       }
-      if (entry == null || waitingLanes.contains(entry.lane)) continue;
+      if (entry == null) continue;
+      if (entry.isExpiredAt(_now())) {
+        // Too old to be of use: no request, and nothing to wait for.
+        await _store.remove(entry.id);
+        _changed();
+        dropped.add(
+          DroppedEntry(
+            entry,
+            'Expired at ${entry.expiresAt!.toUtc().toIso8601String()}',
+            expired: true,
+          ),
+        );
+        continue;
+      }
+      if (waitingLanes.contains(entry.lane)) continue;
       final due = entry.nextAttemptAt;
       if (!retryNow && due != null && due.isAfter(_now())) {
         waitingLanes.add(entry.lane);
@@ -642,11 +704,15 @@ final class FlushReport {
 /// A write that left the outbox without being delivered, and why.
 final class DroppedEntry {
   /// Creates a dropped entry.
-  const DroppedEntry(this.entry, this.reason);
+  const DroppedEntry(this.entry, this.reason, {this.expired = false});
 
   /// The write as it was before the last attempt.
   final OutboxEntry entry;
 
   /// Why it was dropped.
   final String reason;
+
+  /// Whether the write was dropped because its [OutboxEntry.expiresAt] had
+  /// come. No request was made for it in that flush.
+  final bool expired;
 }
