@@ -468,6 +468,34 @@ write leaves the old list or the new one, never half a line. A file that
 cannot be read is reported as a `FormatException` and left untouched - it is
 not treated as an empty outbox.
 
+That keeps the writes, but it also means every `add` and `flush` throws
+until something is done about the file - a backup restored half, a disk
+that was full, a file another tool wrote into. `recover()` is the way out:
+
+```dart
+final store = FileOutboxStore(File('${directory.path}/outbox.jsonl'));
+
+// Once at start, before the first flush.
+final recovery = await store.recover();
+if (recovery.wasDamaged) {
+  // 2 writes kept, 1 line could not be read: "line 3: Unexpected end of input"
+  log('outbox: ${recovery.kept} kept, lost ${recovery.unreadable}');
+  log('the file as it was: ${recovery.copy!.path}');
+}
+
+final outbox = Outbox(store: store, send: sendToBackend);
+```
+
+It reads the file line by line, keeps every entry that can be read in its
+place, copies the file as it was to `outbox.jsonl.damaged` and then writes
+the file again without the lines it could not read. Those lines are in the
+answer (`number`, `text`, `problem`) and still in the copy, so nothing is
+thrown away; what the app does with them - a log line, a note to the user
+that a change was lost - is up to the app. A file without such a line is
+not touched, so the call costs one read. Bytes that are not text at all
+make the store throw a `FileSystemException` instead of a
+`FormatException`; `recover()` handles both.
+
 It lives in its own library because it imports `dart:io`; the main library
 stays usable on the web.
 
@@ -539,6 +567,11 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   an outbox also replaces and removes entries, and a half-written line after
   a crash would need a recovery rule. Write-to-temporary-then-rename gives
   all-or-nothing with no recovery code, and the list is short by nature.
+- **A damaged file is repaired when the app asks, not by itself.** Skipping
+  the lines that cannot be read while loading would get the app going again,
+  and would lose a user's change without anyone hearing of it. So loading
+  stays strict, `recover()` is a call the app makes, its answer lists what
+  was lost, and the copy comes before the rewrite.
 - **`changes` says that something changed, not what.** An event with the new
   count would be out of date as soon as a second change follows, and an event
   with the entry would have to say which of five things happened to it. The

@@ -38,6 +38,16 @@
   unsent writes does not keep the ones nobody will send. A write whose
   request is on its way is left alone. A flush that runs at the same time
   and this call never report the same write twice.
+- `FileOutboxStore.recover()`: makes a file with lines that cannot be read
+  usable again. Until now such a file made every call throw until the app
+  deleted it, and the readable writes went with it. `recover()` keeps every
+  entry that can be read, copies the file as it was to
+  `FileOutboxStore.damagedCopy` (the file's name plus `.damaged`) and then
+  writes the file again without the other lines. Its answer, an
+  `OutboxFileRecovery`, has `kept`, `wasDamaged`, the `copy` and the
+  `unreadable` lines (`UnreadableLine` with `number`, `text`, `problem`).
+  A file that can be read is not touched. Loading stays as strict as it
+  was.
 - `FlushReport.toString()` says how many of the dropped writes were too
   old: `dropped: 2 (1 expired)`.
 
