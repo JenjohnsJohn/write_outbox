@@ -8,7 +8,7 @@ Future<void> main() async {
   var online = false;
 
   Future<SendResult> send(OutboxEntry entry) async {
-    if (!online) return const SendResult.retry('no connection');
+    if (!online) return const SendResult.unreachable('no connection');
     if (entry.payload['start'] == null) {
       return const SendResult.discard('a booking needs a start time');
     }
@@ -51,8 +51,9 @@ Future<void> main() async {
 
   final offline = await outbox.flush();
   print('Offline: $offline');
-  for (final failed in offline.failed) {
-    print('  ${failed.type} waits: ${failed.lastError}');
+  if (offline.unreachable) {
+    // The flush stopped at the first write; no attempt was counted.
+    print('  backend not reached: ${offline.unreachableReason}');
   }
 
   // What a list of bookings would mark as not saved yet.
