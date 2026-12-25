@@ -258,4 +258,111 @@ void main() {
     expect(report.isDrained, isTrue);
     expect(await file.readAsString(), isEmpty);
   });
+
+  group('dropExpired on a file', () {
+    final start = DateTime.utc(2026, 12, 12, 9);
+    final tenPast = start.add(const Duration(minutes: 10));
+    late DateTime now;
+
+    setUp(() => now = start);
+
+    Outbox outboxOnFile(SendResult Function(OutboxEntry entry) send) => Outbox(
+      store: FileOutboxStore(file),
+      send: (entry) async => send(entry),
+      now: () => now,
+    );
+
+    test('a write that got too old is gone from the file', () async {
+      final outbox = outboxOnFile((_) => const SendResult.unreachable());
+      await outbox.add('booking.create', const {}, id: 'keep');
+      await outbox.add(
+        'booking.late',
+        const {},
+        id: 'late',
+        expiresAt: tenPast,
+      );
+      await outbox.add('booking.note', const {}, id: 'also');
+      expect(await idsOnDisk(), ['keep', 'late', 'also']);
+
+      now = tenPast;
+      final dropped = await outbox.dropExpired();
+
+      expect(dropped.single.entry.id, 'late');
+      expect(dropped.single.expired, isTrue);
+      expect(await idsOnDisk(), ['keep', 'also']);
+    });
+
+    test('a write that is not too old yet keeps its time on disk', () async {
+      final outbox = outboxOnFile((_) => const SendResult.unreachable());
+      await outbox.add(
+        'booking.late',
+        const {},
+        id: 'late',
+        expiresAt: tenPast,
+      );
+
+      now = tenPast.subtract(const Duration(seconds: 1));
+      expect(await outbox.dropExpired(), isEmpty);
+
+      final onDisk = await FileOutboxStore(file).loadAll();
+      expect(onDisk.single.id, 'late');
+      expect(onDisk.single.expiresAt, tenPast);
+    });
+
+    test('the only write in the file leaves an empty file', () async {
+      final outbox = outboxOnFile((_) => const SendResult.unreachable());
+      await outbox.add(
+        'booking.late',
+        const {},
+        id: 'late',
+        expiresAt: tenPast,
+      );
+
+      now = tenPast;
+      expect(await outbox.dropExpired(), hasLength(1));
+
+      expect(await file.readAsString(), isEmpty);
+    });
+
+    test('a new process drops what got too old while the app was closed, '
+        'and sends the write behind it', () async {
+      final offline = outboxOnFile((_) => const SendResult.unreachable());
+      await offline.add(
+        'booking.late',
+        const {},
+        id: 'late',
+        lane: 'booking:42',
+        expiresAt: tenPast,
+      );
+      await offline.add(
+        'booking.cancel',
+        const {},
+        id: 'c',
+        lane: 'booking:42',
+      );
+      expect((await offline.flush()).unreachable, isTrue);
+
+      // A new process: new store, new outbox, same file, an hour later.
+      final delivered = <String>[];
+      final later = Outbox(
+        store: FileOutboxStore(file),
+        send: (entry) async {
+          delivered.add(entry.id);
+          return const SendResult.done();
+        },
+        now: () => start.add(const Duration(hours: 1)),
+      );
+      final dropped = await later.dropExpired();
+
+      expect(dropped.single.entry.id, 'late');
+      expect(delivered, isEmpty);
+      expect(await idsOnDisk(), ['c']);
+
+      final report = await later.flush();
+      expect(delivered, ['c']);
+      expect(report.dropped, isEmpty);
+      expect(report.isDrained, isTrue);
+      expect(await file.readAsString(), isEmpty);
+    });
+  });
 }
