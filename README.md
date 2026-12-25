@@ -273,6 +273,20 @@ it first would fail. The profile update is in another lane and goes out.
 Without a lane, every write shares one lane and the outbox is a plain
 first-in-first-out queue.
 
+A "try again" next to one record is about that record. Flush its lane and
+leave the rest of the outbox alone:
+
+```dart
+final report = await outbox.flush(lane: 'booking:42', retryNow: true);
+```
+
+Only the writes of that lane are sent, and only its writes that are too old
+are removed; no other lane gets a request. `report.waiting` still counts
+every write in the outbox, so ask `pending(lane: 'booking:42')` what is left
+for the record. If a flush is already running, that one is returned,
+whatever it was started for - await it and call again when the lane has to
+be tried.
+
 ### Replacing a write
 
 ```dart
