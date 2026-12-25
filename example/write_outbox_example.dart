@@ -63,6 +63,12 @@ Future<void> main() async {
     print('  backend not reached: ${offline.unreachableReason}');
   }
 
+  // The app stays offline and does not flush again. Without a request,
+  // take out what is too old by now, so the list below does not keep it.
+  for (final gone in await outbox.dropExpired()) {
+    print('  not sent in time: ${gone.entry.type}');
+  }
+
   // What a list of bookings would mark as not saved yet.
   print('  unsent per booking: ${await outbox.pendingByLane()}');
 
@@ -76,6 +82,8 @@ Future<void> main() async {
   final report = await outbox.flush(budget: const Duration(seconds: 20));
   print('Online:  $report');
   for (final dropped in report.dropped) {
+    // A write that got too old before this flush would be listed here
+    // too, with `expired` set and no reason.
     final why = dropped.expired ? 'too old' : dropped.reason;
     print('  dropped ${dropped.entry.type}: $why');
   }
