@@ -1,3 +1,24 @@
+## 0.9.0
+
+- `flush(budget: duration)`: the flush starts no request once that much
+  time has passed since it began. For a background task or a push that
+  woke the app, where the platform ends the work after a fixed time and a
+  flush that is cut off in the middle is worse than one that leaves the
+  rest for the next run.
+- `FlushReport.outOfTime` is `true` when at least one write that was due
+  was left unsent for that reason; `toString()` names it. The constructor's
+  new argument is optional.
+- A write that was left is not changed: no attempt is counted, no waiting
+  time is set, and `nextDue()` still says it is due. The order within its
+  lane stays as it is.
+- Writes that are too old are still removed after the time is up. That
+  needs no request.
+- A request that is on its way when the time is up is not ended. The
+  budget limits when a request may start, not how long one takes; that is
+  the timeout of the sender.
+- A budget of zero or less makes no request. A flush that is already
+  running is returned as it was started, with or without a budget.
+
 ## 0.8.0
 
 - `SendResult.unreachable([reason])`: the request did not get as far as the

@@ -17,10 +17,11 @@ import 'send_result.dart';
 /// [remove] takes a write back before it was delivered, [removeLane] all
 /// writes of a lane. A write that was added with `expiresAt` is dropped
 /// instead of sent once that time has come - by [flush], or by
-/// [dropExpired] while the app does not flush. [pending] and [pendingByLane]
-/// say what still waits, and [changes] tells the app when that is no longer
-/// what it was. A `coalesce` hook lets a new write join the one that waits
-/// in front of it.
+/// [dropExpired] while the app does not flush. `flush(budget: ...)` stops
+/// starting requests when the app's time for the work is up. [pending] and
+/// [pendingByLane] say what still waits, and [changes] tells the app when
+/// that is no longer what it was. A `coalesce` hook lets a new write join
+/// the one that waits in front of it.
 ///
 /// The outbox does not watch the network itself. Call [flush] when it makes
 /// sense for the app: at start-up, when the connection comes back, after
@@ -528,13 +529,41 @@ final class Outbox {
   /// [DroppedEntry.expired]. A flush that ended early with
   /// [FlushReport.unreachable] has not looked at the writes behind the one
   /// it stopped at.
-  Future<FlushReport> flush({bool retryNow = false}) =>
-      _running ??= _flush(retryNow).whenComplete(() {
+  ///
+  /// With [budget], the flush starts no request once that much time has
+  /// passed since it began. Use it where the platform gives the app a
+  /// limited time to work - a background task, a push that woke the app -
+  /// and being cut off in the middle would be worse than leaving the rest
+  /// for the next flush:
+  ///
+  /// ```dart
+  /// final report = await outbox.flush(budget: const Duration(seconds: 20));
+  /// if (report.outOfTime) {
+  ///   // Ask the platform for another run.
+  /// }
+  /// ```
+  ///
+  /// The writes that were due and not sent stay as they were - no attempt
+  /// is counted - and [FlushReport.outOfTime] is `true`. Writes that are
+  /// too old are still removed after the time is up, because that needs no
+  /// request. A request that is on its way when the time is up is not
+  /// ended: the budget limits when a request may start, not how long one
+  /// takes, so give the sender a timeout of its own and leave room for it.
+  /// With a budget of zero or less no request is made at all.
+  ///
+  /// Like [retryNow], a budget does not change a flush that is already
+  /// running.
+  Future<FlushReport> flush({bool retryNow = false, Duration? budget}) =>
+      _running ??= _flush(retryNow, budget).whenComplete(() {
         _running = null;
         if (_busyId != null) _settled();
       });
 
-  Future<FlushReport> _flush(bool retryNow) async {
+  Future<FlushReport> _flush(bool retryNow, Duration? budget) async {
+    // Read before the store is: loading the list is part of the time the
+    // app has.
+    final deadline = budget == null ? null : _now().add(budget);
+    var outOfTime = false;
     final sent = <OutboxEntry>[];
     final dropped = <DroppedEntry>[];
     final failed = <OutboxEntry>[];
@@ -581,6 +610,14 @@ final class Outbox {
       if (waitingLanes.contains(entry.lane)) continue;
       final due = entry.nextAttemptAt;
       if (!retryNow && due != null && due.isAfter(_now())) {
+        waitingLanes.add(entry.lane);
+        continue;
+      }
+      if (deadline != null && !_now().isBefore(deadline)) {
+        // No time for another request. The write and the ones behind it in
+        // its lane stay as they are; the loop goes on only to remove what
+        // is too old.
+        outOfTime = true;
         waitingLanes.add(entry.lane);
         continue;
       }
@@ -672,6 +709,7 @@ final class Outbox {
       waiting: waiting,
       unreachable: unreachable,
       unreachableReason: unreachableReason,
+      outOfTime: outOfTime,
     );
   }
 
@@ -721,6 +759,7 @@ final class FlushReport {
     this.failed = const [],
     this.unreachable = false,
     this.unreachableReason,
+    this.outOfTime = false,
   });
 
   /// The writes the backend accepted.
@@ -776,6 +815,19 @@ final class FlushReport {
   /// when it gave none or the flush did not end that way.
   final String? unreachableReason;
 
+  /// Whether the flush left at least one write unsent that was due, because
+  /// the `budget` it was started with was used up.
+  ///
+  /// Such a write is not in [failed] - it was not tried and not changed -
+  /// and `Outbox.nextDue` still says it is due. [sent], [dropped] and
+  /// [failed] have what the flush did in its time. Always `false` for a
+  /// flush without a budget, and for one that ended with [unreachable]
+  /// before its time was up.
+  ///
+  /// `false` does not mean the outbox is empty: writes that wait after a
+  /// failed attempt are not due. [isDrained] answers that.
+  final bool outOfTime;
+
   /// How many writes were in the outbox when the flush ended, including
   /// the ones the app added while it ran.
   final int waiting;
@@ -789,7 +841,8 @@ final class FlushReport {
     return 'FlushReport(sent: ${sent.length}, dropped: ${dropped.length}'
         '${expired == 0 ? '' : ' ($expired expired)'}, '
         'failed: ${failed.length}, waiting: $waiting'
-        '${unreachable ? ', unreachable' : ''})';
+        '${unreachable ? ', unreachable' : ''}'
+        '${outOfTime ? ', out of time' : ''})';
   }
 }
 
