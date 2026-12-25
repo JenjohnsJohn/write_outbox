@@ -130,6 +130,42 @@ The attempt counts like any other. If it fails, the write waits the next,
 longer time, so a backend that is still down is not asked more often than
 the app has reasons to ask. Keep the plain `flush()` for the other triggers.
 
+### When the app has only so much time
+
+A flush that runs in a background task - WorkManager on Android, a
+background refresh or a push on iOS - works against a clock: the platform
+ends the task after a time it decides, in the middle of a request if it has
+to. Give the flush the time it may use:
+
+```dart
+final report = await outbox.flush(budget: const Duration(seconds: 20));
+if (report.outOfTime) {
+  // Something that was due is still waiting: ask for another run.
+}
+```
+
+Once that much time has passed since the flush began, it starts no further
+request. What that means for the writes:
+
+- A write that was due and was not sent stays exactly as it was. No attempt
+  is counted and no waiting time is set, so the next flush takes it first,
+  and the order within its lane is the same.
+- `report.outOfTime` is `true` when at least one due write was left. It is
+  `false` when everything that was due went out, also when the last request
+  ran past the time - and writes that wait after a failed attempt were not
+  due, so they do not count.
+- Writes that are too old (`expiresAt`) are still removed after the time is
+  up. That needs no request.
+- A request that is on its way is not ended. The budget decides when a
+  request may start, not how long one takes; that is the sender's timeout.
+  With 30 seconds from the platform and a sender that gives up after 8, a
+  budget of 20 leaves room for the last request to finish.
+
+The time is measured with the clock the outbox was created with, from the
+moment `flush` is called. A budget of zero or less makes no request. Like
+`retryNow`, it applies to the flush it starts: a flush that is already
+running is returned as it is.
+
 ### When the backend says how long to wait
 
 A backend that is busy or limits requests often says when to come back: a
@@ -558,6 +594,11 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
 - **Head-of-line blocking is per lane.** One global queue is safe but lets a
   single stuck write freeze everything; no ordering at all breaks
   create-then-update. Lanes let the app say which writes depend on each other.
+- **A budget stops between requests, never inside one.** Ending a request
+  from outside would leave nobody knowing whether the backend got it, and
+  the write would need a counted attempt it may not deserve. So the flush
+  only decides whether the next request starts; how long a request may take
+  stays with the sender, which is the code that can cancel it properly.
 - **Giving up is reported, not hidden.** After `maxAttempts` the write is
   returned in `FlushReport.dropped`. Keeping it forever would block its lane
   forever; deleting it quietly would lose user data without a trace.
