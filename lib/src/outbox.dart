@@ -15,9 +15,10 @@ import 'send_result.dart';
 /// ```
 ///
 /// [remove] takes a write back before it was delivered, [removeLane] all
-/// writes of a lane. A write that was added with `expiresAt` is dropped
-/// instead of sent once that time has come - by [flush], or by
-/// [dropExpired] while the app does not flush. `flush(budget: ...)` stops
+/// writes of a lane, [removeAll] every write - for a sign-out. A write
+/// that was added with `expiresAt` is dropped instead of sent once that
+/// time has come - by [flush], or by [dropExpired] while the app does not
+/// flush. `flush(budget: ...)` stops
 /// starting requests when the app's time for the work is up, and
 /// `flush(lane: ...)` sends the writes of one lane only. [pending] and
 /// [pendingByLane] say what still waits, and [changes] tells the app when
@@ -236,15 +237,47 @@ final class Outbox {
   /// The list is empty when the lane had no writes. A write that is added
   /// to the lane while this call runs may stay in the outbox: await the
   /// call before adding to the lane again.
-  Future<List<OutboxEntry>> removeLane(String lane) async {
+  Future<List<OutboxEntry>> removeLane(String lane) => _takeAll(lane);
+
+  /// Takes every write out of the outbox without sending it, and returns
+  /// the writes that were still waiting, oldest first.
+  ///
+  /// Use this when the writes are no longer this user's to send: the user
+  /// signs out, or deletes the account, and the next person on the device
+  /// must not have them delivered under another sign-in.
+  ///
+  /// ```dart
+  /// final unsent = await outbox.removeAll();
+  /// if (unsent.isNotEmpty) {
+  ///   // "3 changes were not saved and are gone."
+  /// }
+  /// ```
+  ///
+  /// The outbox does not ask: when the user should have a say, read
+  /// [pending] first and call this after the answer.
+  ///
+  /// Each write is taken back the way [remove] does it, and [changes] fires
+  /// for each. A write that is being sent at that moment is removed and in
+  /// the list, but its request cannot be called back; the [flush] that is
+  /// running reports it as [remove] describes and sends nothing after it.
+  ///
+  /// The list is empty when nothing waited. A write that is added while
+  /// this call runs may stay in the outbox: await the call before the app
+  /// adds again. The store is left as it is - a `FileOutboxStore` keeps its
+  /// file, with no writes in it.
+  Future<List<OutboxEntry>> removeAll() => _takeAll(null);
+
+  // Every write, or every write of [lane].
+  Future<List<OutboxEntry>> _takeAll(String? lane) async {
     final removed = <OutboxEntry>[];
     for (final listed in await _store.loadAll()) {
-      if (listed.lane != lane) continue;
+      if (lane != null && listed.lane != lane) continue;
       // Taken one by one, so a write the flush is sending right now gets
       // the same care as in [remove]. The entry comes from the store at
       // that moment: the app may have replaced it since the list was read.
       final taken = await _take(listed.id);
-      if (taken != null && taken.lane == lane) removed.add(taken);
+      if (taken == null) continue;
+      if (lane == null || taken.lane == lane) removed.add(taken);
     }
     return removed;
   }
