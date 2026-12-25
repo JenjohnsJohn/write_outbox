@@ -385,6 +385,25 @@ one whose request is on its way. Writes in other lanes stay. A write added to
 the lane while the call runs may stay as well, so await the call before
 adding to that lane again.
 
+When the user signs out, nothing that waits is theirs to send any more, and
+the next person on the device must not have it delivered under another
+sign-in. `removeAll` takes back every write, whatever its lane:
+
+```dart
+final unsent = await outbox.removeAll();
+if (unsent.isNotEmpty) {
+  // "3 changes were not saved and are gone."
+}
+```
+
+It works like `removeLane` for all lanes at once and returns what it took
+out, oldest first. The outbox does not ask the user: to warn before the
+sign-out, read `pending()` first and call `removeAll` after the answer. A
+request that is on its way still cannot be called back, so sign out at the
+backend after the call and the flush that was running have finished. The
+store itself stays - a `FileOutboxStore` keeps its file, with no writes in
+it.
+
 ### A write that is only worth sending for a while
 
 Some writes are of no use once a moment has passed: "running 10 minutes

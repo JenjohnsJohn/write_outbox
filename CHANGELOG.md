@@ -24,6 +24,11 @@
   `FlushReport.waiting` still counts every write in the outbox. It works
   together with `retryNow` and `budget`, and like them it does not change a
   flush that is already running.
+- `removeAll()`: takes every write out of the outbox without sending it
+  and returns them, oldest first. For a sign-out, where what waits must
+  not be delivered under the next sign-in. Each write is taken back the
+  way `remove` does it, also the one whose request is on its way, and
+  `changes` fires for each.
 
 ## 0.8.0
 
