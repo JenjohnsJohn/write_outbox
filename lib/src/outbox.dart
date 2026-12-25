@@ -18,7 +18,8 @@ import 'send_result.dart';
 /// writes of a lane. A write that was added with `expiresAt` is dropped
 /// instead of sent once that time has come - by [flush], or by
 /// [dropExpired] while the app does not flush. `flush(budget: ...)` stops
-/// starting requests when the app's time for the work is up. [pending] and
+/// starting requests when the app's time for the work is up, and
+/// `flush(lane: ...)` sends the writes of one lane only. [pending] and
 /// [pendingByLane] say what still waits, and [changes] tells the app when
 /// that is no longer what it was. A `coalesce` hook lets a new write join
 /// the one that waits in front of it.
@@ -551,15 +552,39 @@ final class Outbox {
   /// takes, so give the sender a timeout of its own and leave room for it.
   /// With a budget of zero or less no request is made at all.
   ///
-  /// Like [retryNow], a budget does not change a flush that is already
-  /// running.
-  Future<FlushReport> flush({bool retryNow = false, Duration? budget}) =>
-      _running ??= _flush(retryNow, budget).whenComplete(() {
-        _running = null;
-        if (_busyId != null) _settled();
-      });
+  /// With [lane], only the writes of that lane are looked at: the due ones
+  /// are sent and the ones that are too old are removed. Use it for a
+  /// "try again" next to one record, where the user asked about that
+  /// record and not about everything else that waits:
+  ///
+  /// ```dart
+  /// final report = await outbox.flush(lane: 'booking:42', retryNow: true);
+  /// ```
+  ///
+  /// The other lanes are left exactly as they are - no request, and a
+  /// write of theirs that is too old stays until a flush without [lane] or
+  /// [dropExpired] runs. [FlushReport.waiting] still counts every write in
+  /// the outbox, so [FlushReport.isDrained] is about the whole outbox;
+  /// `pending(lane: ...)` says what is left in the lane. A lane without
+  /// writes makes no request.
+  ///
+  /// Like [retryNow], [budget] and [lane] do not change a flush that is
+  /// already running: that flush is returned, whatever it was started for.
+  /// When it matters that the lane was tried, await it and call again.
+  Future<FlushReport> flush({
+    bool retryNow = false,
+    Duration? budget,
+    String? lane,
+  }) => _running ??= _flush(retryNow, budget, lane).whenComplete(() {
+    _running = null;
+    if (_busyId != null) _settled();
+  });
 
-  Future<FlushReport> _flush(bool retryNow, Duration? budget) async {
+  Future<FlushReport> _flush(
+    bool retryNow,
+    Duration? budget,
+    String? lane,
+  ) async {
     // Read before the store is: loading the list is part of the time the
     // app has.
     final deadline = budget == null ? null : _now().add(budget);
@@ -572,6 +597,8 @@ final class Outbox {
     String? unreachableReason;
 
     for (final listed in await _store.loadAll()) {
+      // A flush of one lane does not touch the others.
+      if (lane != null && listed.lane != lane) continue;
       // A write that is too old is dropped even when its lane waits; the
       // others in a waiting lane are not looked at again.
       if (waitingLanes.contains(listed.lane) && !listed.isExpiredAt(_now())) {
@@ -592,6 +619,9 @@ final class Outbox {
         entry = await _current(listed.id);
       }
       if (entry == null) continue;
+      // Replaced by its id with a write of another lane since the list was
+      // read: no longer this flush's business.
+      if (lane != null && entry.lane != lane) continue;
       if (entry.isExpiredAt(_now())) {
         // [dropExpired] is removing this write and reports it.
         if (_expiring.contains(entry.id)) continue;

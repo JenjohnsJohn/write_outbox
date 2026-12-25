@@ -18,6 +18,12 @@
   the timeout of the sender.
 - A budget of zero or less makes no request. A flush that is already
   running is returned as it was started, with or without a budget.
+- `flush(lane: 'booking:42')`: only the writes of that lane are sent, and
+  only its writes that are too old are removed. For a "try again" next to
+  one record. The other lanes get no request and are not changed;
+  `FlushReport.waiting` still counts every write in the outbox. It works
+  together with `retryNow` and `budget`, and like them it does not change a
+  flush that is already running.
 
 ## 0.8.0
 
