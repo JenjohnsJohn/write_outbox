@@ -72,7 +72,8 @@ Future<void> main() async {
   });
 
   online = true;
-  final report = await outbox.flush();
+  // A background task has a limited time: start no request after 20 s.
+  final report = await outbox.flush(budget: const Duration(seconds: 20));
   print('Online:  $report');
   for (final dropped in report.dropped) {
     final why = dropped.expired ? 'too old' : dropped.reason;
