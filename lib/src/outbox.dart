@@ -757,6 +757,8 @@ final class Outbox {
                 entry,
                 'Gave up after $attempts attempts'
                 '${reason == null ? '' : ': $reason'}',
+                gaveUp: true,
+                lastError: reason,
               ),
             );
           } else {
@@ -966,12 +968,19 @@ final class DroppedEntry {
     this.reason, {
     this.expired = false,
     this.behind,
+    this.gaveUp = false,
+    this.lastError,
   });
 
   /// The write as it was before the last attempt.
   final OutboxEntry entry;
 
   /// Why it was dropped.
+  ///
+  /// For a write the sender refused, the reason the sender gave. For one
+  /// that was given up, a sentence of the outbox with the number of
+  /// attempts and the sender's last reason in it; [gaveUp] and [lastError]
+  /// have the same without the sentence.
   final String reason;
 
   /// Whether the write was dropped because its [OutboxEntry.expiresAt] had
@@ -986,4 +995,35 @@ final class DroppedEntry {
   /// No request was made for this write in that flush. [reason] is the
   /// reason the sender gave for the write in front.
   final String? behind;
+
+  /// Whether the write was dropped because its last attempt failed: the
+  /// sender answered [SendResult.retry] or threw, and that was attempt
+  /// number `Outbox.maxAttempts`.
+  ///
+  /// The backend did not refuse such a write - it could not be delivered
+  /// in the attempts it had. That is a different message to the user than
+  /// a [SendResult.discard], and the app may want to offer it again:
+  ///
+  /// ```dart
+  /// for (final dropped in report.dropped) {
+  ///   if (dropped.gaveUp) {
+  ///     // "Could not be saved after several tries." - with a "try again"
+  ///     // that adds dropped.entry.payload as a new write.
+  ///   }
+  /// }
+  /// ```
+  ///
+  /// `false` for a write the sender answered with [SendResult.discard] or
+  /// [SendResult.discardLane], also when that answer came on the last
+  /// attempt, and for a write with [expired] or [behind].
+  final bool gaveUp;
+
+  /// What the sender gave as the reason for the last failed attempt of a
+  /// write with [gaveUp], as it was passed to [SendResult.retry] or the
+  /// text of what the sender threw. `null` when the sender gave none, and
+  /// for every write that was not given up.
+  ///
+  /// [entry] is the write as it was before that attempt, so its
+  /// [OutboxEntry.lastError] is the reason of the attempt before.
+  final String? lastError;
 }

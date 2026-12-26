@@ -306,6 +306,38 @@ if (last && entry.type == 'booking.create') {
 }
 ```
 
+### When a write is given up
+
+After `maxAttempts` failed attempts a write is removed and handed back in
+`report.dropped`, next to the writes the sender refused. The two are not
+the same news: a refused write was wrong, a given-up one was never
+answered. `gaveUp` tells them apart, and `lastError` has what the sender
+said about the last attempt:
+
+```dart
+for (final dropped in report.dropped) {
+  if (dropped.gaveUp) {
+    // "Could not be saved after several tries." - and a "try again":
+    retryLater.add(dropped.entry);
+    log('given up: ${dropped.entry.type}, last error ${dropped.lastError}');
+  } else if (!dropped.expired && dropped.behind == null) {
+    print('${dropped.entry.type} was not saved: ${dropped.reason}');
+  }
+}
+```
+
+- `reason` still has the sentence it had: `Gave up after 8 attempts: HTTP
+  503`. `lastError` is the part after the colon, as the sender passed it to
+  `SendResult.retry`, or the text of what it threw; `null` when it gave no
+  reason.
+- `dropped.entry` is the write as it was before its last attempt, so
+  `entry.lastError` is the reason of the attempt before that one.
+- To offer the write again, add its type and payload as a new write. It
+  starts with no attempts. Give it a new id unless the backend is fine with
+  seeing the old one again - it may have received one of the attempts.
+- A write the sender answered with `discard` or `discardLane` on its last
+  attempt was refused, not given up: `gaveUp` is `false`.
+
 ### While a flush runs
 
 `add` and `remove` can be called while a flush runs. A write that is added
@@ -692,8 +724,9 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   only decides whether the next request starts; how long a request may take
   stays with the sender, which is the code that can cancel it properly.
 - **Giving up is reported, not hidden.** After `maxAttempts` the write is
-  returned in `FlushReport.dropped`. Keeping it forever would block its lane
-  forever; deleting it quietly would lose user data without a trace.
+  returned in `FlushReport.dropped`, marked `gaveUp`. Keeping it forever
+  would block its lane forever; deleting it quietly would lose user data
+  without a trace.
 - **Time and randomness are injected.** `now` and `random` are constructor
   parameters, so the tests check exact retry instants without waiting.
 - **The file store rewrites the whole file.** Appending would be cheaper, but
