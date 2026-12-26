@@ -275,9 +275,10 @@ final class Outbox {
       // Taken one by one, so a write the flush is sending right now gets
       // the same care as in [remove]. The entry comes from the store at
       // that moment: the app may have replaced it since the list was read.
-      final taken = await _take(listed.id);
-      if (taken == null) continue;
-      if (lane == null || taken.lane == lane) removed.add(taken);
+      // A write the app has moved to another lane by its id meanwhile is
+      // not this call's to take.
+      final taken = await _take(listed.id, lane: lane);
+      if (taken != null) removed.add(taken);
     }
     return removed;
   }
@@ -356,7 +357,8 @@ final class Outbox {
     expired: true,
   );
 
-  Future<OutboxEntry?> _take(String id) async {
+  // With [lane], only a write that is in that lane when the store is read.
+  Future<OutboxEntry?> _take(String id, {String? lane}) async {
     // Set before the store is called, for the same reason as in [add]: the
     // flush must not put the write back while it is being removed here.
     if (id == _sendingId) {
@@ -367,7 +369,9 @@ final class Outbox {
     try {
       OutboxEntry? waiting;
       for (final entry in await _store.loadAll()) {
-        if (entry.id == id) waiting = entry;
+        if (entry.id == id && (lane == null || entry.lane == lane)) {
+          waiting = entry;
+        }
       }
       if (waiting != null) {
         await _store.remove(id);
