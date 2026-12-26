@@ -26,6 +26,11 @@
 - Fixed: `removeLane` removed a write that the app had moved to another
   lane by its id while the call was running, and did not list it. Such a
   write now stays.
+- `DroppedEntry.gaveUp` is `true` for a write that was dropped because its
+  last attempt failed, and `DroppedEntry.lastError` has the reason the
+  sender gave for that attempt. Until now such a write could only be told
+  from a refused one by the text of `reason`, which is unchanged. Both
+  constructor arguments are optional.
 
 ## 0.9.0
 
