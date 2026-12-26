@@ -9,8 +9,10 @@ Future<void> main() async {
 
   Future<SendResult> send(OutboxEntry entry) async {
     if (!online) return const SendResult.unreachable('no connection');
-    if (entry.payload['start'] == null) {
-      return const SendResult.discard('a booking needs a start time');
+    if (entry.type == 'booking.create' && entry.payload['start'] == null) {
+      // Refused for good, and what waits behind it for the same booking
+      // is of no use without it: no request for those.
+      return const SendResult.discardLane('a booking needs a start time');
     }
     // A real sender makes the request here and passes entry.id as the
     // idempotency key.
@@ -48,6 +50,10 @@ Future<void> main() async {
     'start': '2026-12-10T14:00:00Z',
   }, lane: 'booking:42');
   await outbox.add('booking.create', {'id': 43}, lane: 'booking:43');
+  await outbox.add('booking.note', {
+    'id': 43,
+    'note': 'Please ring twice',
+  }, lane: 'booking:43');
   // Only worth sending until the booking starts - and that was long ago.
   await outbox.add(
     'booking.late',
@@ -85,7 +91,9 @@ Future<void> main() async {
     // A write that got too old before this flush would be listed here
     // too, with `expired` set and no reason.
     final why = dropped.expired ? 'too old' : dropped.reason;
-    print('  dropped ${dropped.entry.type}: $why');
+    // `behind` is set for a write that went with the one in front of it.
+    final how = dropped.behind == null ? '' : ' (not sent, went with it)';
+    print('  dropped ${dropped.entry.type}: $why$how');
   }
 
   await outbox.close();

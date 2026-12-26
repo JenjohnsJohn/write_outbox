@@ -1,3 +1,32 @@
+## 0.10.0
+
+- `SendResult.discardLane(reason)`: the backend will never accept this
+  write, and the writes behind it in its lane are of no use without it -
+  a booking that was refused, with the notes added to it afterwards. The
+  write and every other write of its lane are removed; the others get no
+  request. With `SendResult.discard` they were sent next, each to a record
+  the backend does not have.
+- All of them are in `FlushReport.dropped`, the refused write first and
+  the others oldest first, with the same reason. The new
+  `DroppedEntry.behind` has the id of the refused write on the ones that
+  went with it and is `null` on every other dropped write. `changes`
+  fires for each.
+- The lane is taken as it is in the store when the answer is handled: a
+  write added while the request was on its way goes as well, one added
+  afterwards is a new write and is sent. A write the app replaced, took
+  back or moved to another lane by its id meanwhile is reported in its
+  new version, or not at all.
+- When the refused write itself was replaced while its request was on its
+  way, the answer belongs to the old version and nothing is removed, as
+  for every other answer.
+- `SendDiscard.lane` says which of the two a result is. No new subtype of
+  `SendResult`: code that switches over the subtypes needs no new case.
+- A write that is given up after `maxAttempts` still leaves its lane as it
+  is.
+- Fixed: `removeLane` removed a write that the app had moved to another
+  lane by its id while the call was running, and did not list it. Such a
+  write now stays.
+
 ## 0.9.0
 
 - `flush(budget: duration)`: the flush starts no request once that much

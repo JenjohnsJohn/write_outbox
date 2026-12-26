@@ -26,6 +26,9 @@ the optional file store needs `dart:io` (everything except the web).
 - **Three outcomes per attempt.** Done, try again later, or never going to
   work - the sender decides, because only it knows what a 409 or a 422 means
   for the app.
+- **A refused write can take its lane with it.** When the booking itself is
+  refused, the notes that wait behind it get no request: the sender says
+  so, and all of them come back in the report.
 - **No connection is not a failed attempt.** A sender that knows the request
   never got to the backend has a fourth answer. The write keeps its
   attempts, and the flush stops there and does not fail once per lane.
@@ -253,6 +256,57 @@ Two things to know:
   timeout nobody knows whether it did, so a timeout stays a
   `SendResult.retry` - and a sender that throws still counts as one,
   because the outbox cannot tell a dead connection from a bug.
+
+### When a refused write makes the rest of its lane pointless
+
+A booking is made offline, and the user adds a note to it and moves it by
+an hour before the phone is back online. Then the backend refuses the
+booking. With `SendResult.discard` the booking is dropped and the lane goes
+on: the note and the new time are sent next, to a booking the backend does
+not have, and each comes back with its own 404. The sender knows better at
+the first answer:
+
+```dart
+send: (entry) async {
+  final response = await api.post('/${entry.type}', body: entry.payload);
+  if (entry.type == 'booking.create' && response.statusCode == 422) {
+    return const SendResult.discardLane('The booking was refused');
+  }
+  // ... the answers as above
+}
+```
+
+`discardLane` removes the write and every other write of its lane. The
+others get no request. All of them are in `report.dropped`, the refused one
+first and the rest oldest first, with the same reason; `behind` is set on
+the ones that went with it and has the id of the write in front:
+
+```dart
+for (final dropped in report.dropped) {
+  if (dropped.behind != null) continue; // one message per booking is enough
+  print('${dropped.entry.type} was not saved: ${dropped.reason}');
+}
+```
+
+What is in the lane is decided when the answer is handled, so a write the
+user added while the request was on its way goes as well. A write that is
+added to the lane after that is a new write and is sent - if the app keeps
+a refused record on screen, take it away when the report comes. The other
+lanes are not touched.
+
+A write that is given up after `maxAttempts` does not take its lane with
+it: nobody said it was wrong, the backend just did not answer. A sender
+that wants that for a kind of write can say it itself, with
+`entry.attempts` in hand:
+
+```dart
+final last = entry.attempts + 1 >= outbox.maxAttempts;
+if (last && entry.type == 'booking.create') {
+  return const SendResult.discardLane('The booking could not be sent');
+}
+```
+
+### While a flush runs
 
 `add` and `remove` can be called while a flush runs. A write that is added
 then goes out with the next flush; `FlushReport.waiting` counts it, so
@@ -624,6 +678,11 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
   counted would keep a broken write in its lane for good. So an exception
   counts as a failed attempt, and only a sender that says `unreachable`
   gets the free pass.
+- **Dropping the lane is the sender's word as well.** The outbox knows that
+  writes share a lane, not why. Edits of a record that was refused are
+  pointless; a "like" behind a failed "like" is not. So a discard keeps the
+  lane going unless the sender says `discardLane`, and the outbox never
+  decides that from a status code or from giving up.
 - **Head-of-line blocking is per lane.** One global queue is safe but lets a
   single stuck write freeze everything; no ordering at all breaks
   create-then-update. Lanes let the app say which writes depend on each other.

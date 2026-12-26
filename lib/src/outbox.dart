@@ -20,7 +20,9 @@ import 'send_result.dart';
 /// time has come - by [flush], or by [dropExpired] while the app does not
 /// flush. `flush(budget: ...)` stops
 /// starting requests when the app's time for the work is up, and
-/// `flush(lane: ...)` sends the writes of one lane only. [pending] and
+/// `flush(lane: ...)` sends the writes of one lane only. A sender that
+/// answers [SendResult.discardLane] has the writes behind a refused one
+/// removed with it. [pending] and
 /// [pendingByLane] say what still waits, and [changes] tells the app when
 /// that is no longer what it was. A `coalesce` hook lets a new write join
 /// the one that waits in front of it.
@@ -275,9 +277,10 @@ final class Outbox {
       // Taken one by one, so a write the flush is sending right now gets
       // the same care as in [remove]. The entry comes from the store at
       // that moment: the app may have replaced it since the list was read.
-      final taken = await _take(listed.id);
-      if (taken == null) continue;
-      if (lane == null || taken.lane == lane) removed.add(taken);
+      // A write the app has moved to another lane by its id meanwhile is
+      // not this call's to take.
+      final taken = await _take(listed.id, lane: lane);
+      if (taken != null) removed.add(taken);
     }
     return removed;
   }
@@ -356,7 +359,8 @@ final class Outbox {
     expired: true,
   );
 
-  Future<OutboxEntry?> _take(String id) async {
+  // With [lane], only a write that is in that lane when the store is read.
+  Future<OutboxEntry?> _take(String id, {String? lane}) async {
     // Set before the store is called, for the same reason as in [add]: the
     // flush must not put the write back while it is being removed here.
     if (id == _sendingId) {
@@ -367,7 +371,9 @@ final class Outbox {
     try {
       OutboxEntry? waiting;
       for (final entry in await _store.loadAll()) {
-        if (entry.id == id) waiting = entry;
+        if (entry.id == id && (lane == null || entry.lane == lane)) {
+          waiting = entry;
+        }
       }
       if (waiting != null) {
         await _store.remove(id);
@@ -564,6 +570,12 @@ final class Outbox {
   /// [FlushReport.unreachable] has not looked at the writes behind the one
   /// it stopped at.
   ///
+  /// When the sender answers [SendResult.discardLane], the write and every
+  /// other write of its lane are removed, the others without a request.
+  /// All of them are in [FlushReport.dropped]; the ones that stood behind
+  /// have [DroppedEntry.behind]. A write that is added to the lane after
+  /// the answer was handled stays and is sent by the next flush.
+  ///
   /// With [budget], the flush starts no request once that much time has
   /// passed since it began. Use it where the platform gives the app a
   /// limited time to work - a background task, a push that woke the app -
@@ -728,10 +740,13 @@ final class Outbox {
           await _store.remove(entry.id);
           _changed();
           sent.add(entry);
-        case SendDiscard(:final reason):
+        case SendDiscard(:final reason, lane: final wholeLane):
           await _store.remove(entry.id);
           _changed();
           dropped.add(DroppedEntry(entry, reason));
+          if (wholeLane) {
+            dropped.addAll(await _dropBehind(entry, reason));
+          }
         case SendRetry(:final reason, :final after):
           final attempts = entry.attempts + 1;
           if (attempts >= maxAttempts) {
@@ -774,6 +789,40 @@ final class Outbox {
       unreachableReason: unreachableReason,
       outOfTime: outOfTime,
     );
+  }
+
+  // The sender said the lane of [head] is of no use without it: every
+  // other write of that lane goes, without a request.
+  Future<List<DroppedEntry>> _dropBehind(
+    OutboxEntry head,
+    String reason,
+  ) async {
+    final dropped = <DroppedEntry>[];
+    for (final listed in await _store.loadAll()) {
+      if (listed.lane != head.lane) continue;
+      // An [add] may be saving a merged payload for this write right now.
+      // Wait for it, so the report has what the app handed over.
+      for (
+        var saving = _merging[listed.id];
+        saving != null;
+        saving = _merging[listed.id]
+      ) {
+        await saving;
+      }
+      // [dropExpired] is removing this write and reports it, or the app
+      // is taking it back and knows.
+      if (_expiring.contains(listed.id)) continue;
+      if (_removing.contains(listed.id)) continue;
+      // The entry comes from the store at that moment, and only when it
+      // is still in the lane: the app may have replaced it by its id.
+      final taken = await _take(listed.id, lane: head.lane);
+      // A list [add] read across this may show the write that is gone.
+      _flushSteps++;
+      if (taken != null) {
+        dropped.add(DroppedEntry(taken, reason, behind: head.id));
+      }
+    }
+    return dropped;
   }
 
   // The flush is done with the write it was sending: the store has the
@@ -912,7 +961,12 @@ final class FlushReport {
 /// A write that left the outbox without being delivered, and why.
 final class DroppedEntry {
   /// Creates a dropped entry.
-  const DroppedEntry(this.entry, this.reason, {this.expired = false});
+  const DroppedEntry(
+    this.entry,
+    this.reason, {
+    this.expired = false,
+    this.behind,
+  });
 
   /// The write as it was before the last attempt.
   final OutboxEntry entry;
@@ -924,4 +978,12 @@ final class DroppedEntry {
   /// come. No request was made for it in that flush or by
   /// `Outbox.dropExpired`.
   final bool expired;
+
+  /// The id of the write this one stood behind in its lane, when the
+  /// sender answered that write with [SendResult.discardLane]; `null` for
+  /// every other dropped write, also for the one that got the answer.
+  ///
+  /// No request was made for this write in that flush. [reason] is the
+  /// reason the sender gave for the write in front.
+  final String? behind;
 }
