@@ -94,10 +94,12 @@ final class Outbox {
 
   // The ids of writes that are being removed because they are too old, by
   // the flush or by [dropExpired], so each is reported by one of them only.
-  // [_puts] moves each time a write is handed to the store: a list that
-  // was read across that may show a write the app has replaced since.
+  // [_handed] moves each time [add], [remove] and the calls built on it, or
+  // [dropExpired] hand the store a write to save or to remove: a list that
+  // was read across that may show a write the app has replaced or one that
+  // is gone. What the flush does to the store moves [_flushSteps].
   final Set<String> _expiring = {};
-  int _puts = 0;
+  int _handed = 0;
   Future<void> _lastCoalescingAdd = Future.value();
 
   /// Fires each time the writes in the outbox have changed.
@@ -198,7 +200,7 @@ final class Outbox {
       _replacedWhileSending = true;
       _removedWhileSending = false;
     }
-    _puts++;
+    _handed++;
     await _store.put(entry);
     _changed();
     return entry;
@@ -317,11 +319,12 @@ final class Outbox {
   Future<List<DroppedEntry>> dropExpired() async {
     while (true) {
       final steps = _flushSteps;
-      final puts = _puts;
+      final handed = _handed;
       final entries = await _store.loadAll();
-      // The flush moved on or a write was saved while the list was read:
-      // it may show a write that is gone or has been replaced by now.
-      if (steps != _flushSteps || puts != _puts) continue;
+      // The flush moved on, or a write was saved or taken back while the
+      // list was read: it may show a write that is gone or has been
+      // replaced by now.
+      if (steps != _flushSteps || handed != _handed) continue;
       // No await from here until every removal is with the store.
       final time = _now();
       final expired = [
@@ -335,6 +338,7 @@ final class Outbox {
       if (expired.isEmpty) return const [];
       final ids = [for (final entry in expired) entry.id];
       _expiring.addAll(ids);
+      _handed++;
       try {
         await Future.wait([for (final id in ids) _store.remove(id)]);
       } catch (_) {
@@ -376,6 +380,7 @@ final class Outbox {
         }
       }
       if (waiting != null) {
+        _handed++;
         await _store.remove(id);
         _changed();
       }
@@ -396,10 +401,13 @@ final class Outbox {
       OutboxEntry? waiting;
       while (true) {
         final steps = _flushSteps;
+        final handed = _handed;
         final entries = await _store.loadAll();
         // The flush took a write up or finished one while the list was
-        // read. The list may still show a write that is gone by now.
-        if (steps != _flushSteps) continue;
+        // read, or the app replaced a write by its id, took one back or
+        // had the old ones dropped. The list may still show a write that
+        // is gone by now, or one with the payload it had before.
+        if (steps != _flushSteps || handed != _handed) continue;
         for (final entry in entries) {
           if (entry.lane == added.lane) waiting = entry;
         }
@@ -411,7 +419,7 @@ final class Outbox {
           ? null
           : _coalesce!(waiting, added);
       if (waiting == null || payload == null) {
-        _puts++;
+        _handed++;
         await _store.put(added);
         _changed();
         return added;
@@ -430,7 +438,7 @@ final class Outbox {
       final saved = Completer<void>();
       _merging[merged.id] = saved.future;
       try {
-        _puts++;
+        _handed++;
         await _store.put(merged);
       } finally {
         unawaited(_merging.remove(merged.id));
