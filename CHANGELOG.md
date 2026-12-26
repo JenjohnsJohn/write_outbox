@@ -31,6 +31,18 @@
   sender gave for that attempt. Until now such a write could only be told
   from a refused one by the text of `reason`, which is unchanged. Both
   constructor arguments are optional.
+- Fixed: with a `coalesce` hook, an `add` that was reading the list of the
+  store while the app replaced the waiting write by its id, took it back
+  (`remove`, `removeLane`, `removeAll`) or had it dropped (`dropExpired`)
+  could merge into the write as it was before and save that: the
+  replacement was lost, or the write that was gone came back. The same
+  `add` could also join a write in front of one that was added by its id
+  meanwhile. It now reads the list again. This needs a store that answers
+  `loadAll` with the list from before a later change, as a database can;
+  it was not seen with `InMemoryOutboxStore` or `FileOutboxStore`.
+- Fixed: with such a store, `dropExpired` could list a write the app took
+  back while the list was read, and it now reads again after a `remove`
+  as it did after an `add`.
 
 ## 0.9.0
 
