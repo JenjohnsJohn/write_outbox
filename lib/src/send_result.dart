@@ -77,6 +77,28 @@ sealed class SendResult {
   /// error or a conflict the app resolves by letting the server win. The
   /// entry is removed and reported as dropped.
   const factory SendResult.discard(String reason) = SendDiscard;
+
+  /// The backend will never accept this write, and the writes behind it in
+  /// its lane are of no use without it: a booking that was refused, with
+  /// the notes the user added to it afterwards. The entry and every other
+  /// write of its lane are removed and reported as dropped.
+  ///
+  /// ```dart
+  /// if (entry.type == 'booking.create' && response.statusCode == 422) {
+  ///   return SendResult.discardLane('The booking was refused');
+  /// }
+  /// ```
+  ///
+  /// With [SendResult.discard] the writes behind the refused one are sent
+  /// next, one request each, to a record the backend does not have. Here
+  /// they get no request. Each is in `FlushReport.dropped` with the same
+  /// [reason], and its `DroppedEntry.behind` has the id of this entry.
+  ///
+  /// The writes of the lane are taken as they are in the store when the
+  /// answer is handled, so one that was added while the request was on its
+  /// way goes as well. A write that is added to the lane after that is a
+  /// new write and is sent.
+  const factory SendResult.discardLane(String reason) = SendDiscard.lane;
 }
 
 /// See [SendResult.done].
@@ -110,13 +132,20 @@ final class SendUnreachable extends SendResult {
   final String? reason;
 }
 
-/// See [SendResult.discard].
+/// See [SendResult.discard] and [SendResult.discardLane].
 final class SendDiscard extends SendResult {
   /// Creates the result.
-  const SendDiscard(this.reason);
+  const SendDiscard(this.reason) : lane = false;
+
+  /// Creates the result of [SendResult.discardLane].
+  const SendDiscard.lane(this.reason) : lane = true;
 
   /// Why the write can never succeed.
   final String reason;
+
+  /// Whether the other writes of the entry's lane are removed with it. See
+  /// [SendResult.discardLane].
+  final bool lane;
 }
 
 /// Decides whether a write that is being added joins one that still waits.
