@@ -1,9 +1,25 @@
 ## 0.10.1
 
 Fixes for a store that answers `loadAll` with the list from before a later
-change, as a database can. None of this was seen with `InMemoryOutboxStore`
-or `FileOutboxStore`.
+change, as a database can. Only the first of them was seen with a store of
+this package.
 
+- Fixed, and this one happens with `FileOutboxStore`: a write the app
+  replaced by its id while the store was still busy with an earlier change
+  could be sent with the old payload and, when the backend accepted it,
+  the new one was removed unsent. The store had the save in its queue and
+  answered the flush's read without it. In the same way a write taken
+  back at that moment was not found by `remove`, and `removeAll` missed a
+  write whose `add` had not completed. The outbox now asks for a list only
+  when the store is done with every save and removal it was handed.
+  `InMemoryOutboxStore` is not affected.
+- A store therefore has to show a change only once the future of its `put`
+  or `remove` has completed. Before, a `loadAll` called after `put` was
+  called had to show it, which `FileOutboxStore` did not always do.
+- An `add` on an outbox with a coalesce hook, `remove`, `removeLane`,
+  `removeAll`, `dropExpired` and `flush` wait for a save or removal that
+  is still with the store before they read. `add` without the hook reads
+  nothing and does not wait.
 - Fixed: a flush that was reading a write before its request while the app
   replaced that write by its id sent the old payload and, when the backend
   accepted it, removed the new one. A write the app took back at that

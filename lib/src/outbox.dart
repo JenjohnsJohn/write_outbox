@@ -100,6 +100,11 @@ final class Outbox {
   // is gone. What the flush does to the store moves [_flushSteps].
   final Set<String> _expiring = {};
   int _handed = 0;
+
+  // How many saves and removals the store is still working on. A list is
+  // read only when there are none, see [_listNow].
+  int _storing = 0;
+  Completer<void>? _stored;
   Future<void> _lastCoalescingAdd = Future.value();
 
   /// Fires each time the writes in the outbox have changed.
@@ -201,7 +206,7 @@ final class Outbox {
       _removedWhileSending = false;
     }
     _handed++;
-    await _store.put(entry);
+    await _put(entry);
     _changed();
     return entry;
   }
@@ -274,6 +279,7 @@ final class Outbox {
   // Every write, or every write of [lane].
   Future<List<OutboxEntry>> _takeAll(String? lane) async {
     final removed = <OutboxEntry>[];
+    if (_storing > 0) await _storeDone();
     for (final listed in await _store.loadAll()) {
       if (lane != null && listed.lane != lane) continue;
       // Taken one by one, so a write the flush is sending right now gets
@@ -318,6 +324,7 @@ final class Outbox {
   /// are gone then, and [changes] fires once.
   Future<List<DroppedEntry>> dropExpired() async {
     while (true) {
+      if (_storing > 0) await _storeDone();
       final steps = _flushSteps;
       final handed = _handed;
       final entries = await _store.loadAll();
@@ -340,7 +347,7 @@ final class Outbox {
       _expiring.addAll(ids);
       _handed++;
       try {
-        await Future.wait([for (final id in ids) _store.remove(id)]);
+        await Future.wait([for (final id in ids) _remove(id)]);
       } catch (_) {
         // Some of the writes may be gone all the same.
         _changed();
@@ -389,7 +396,7 @@ final class Outbox {
           _replacedWhileSending = false;
         }
         _handed++;
-        await _store.remove(id);
+        await _remove(id);
         _changed();
       }
       return waiting;
@@ -408,6 +415,7 @@ final class Outbox {
     try {
       OutboxEntry? waiting;
       while (true) {
+        if (_storing > 0) await _storeDone();
         final steps = _flushSteps;
         final handed = _handed;
         final entries = await _store.loadAll();
@@ -428,7 +436,7 @@ final class Outbox {
           : _coalesce!(waiting, added);
       if (waiting == null || payload == null) {
         _handed++;
-        await _store.put(added);
+        await _put(added);
         _changed();
         return added;
       }
@@ -447,7 +455,7 @@ final class Outbox {
       _merging[merged.id] = saved.future;
       try {
         _handed++;
-        await _store.put(merged);
+        await _put(merged);
       } finally {
         unawaited(_merging.remove(merged.id));
         saved.complete();
@@ -657,6 +665,7 @@ final class Outbox {
     var unreachable = false;
     String? unreachableReason;
 
+    if (_storing > 0) await _storeDone();
     for (final listed in await _store.loadAll()) {
       // A flush of one lane does not touch the others.
       if (lane != null && listed.lane != lane) continue;
@@ -690,7 +699,7 @@ final class Outbox {
         _expiring.add(entry.id);
         _flushSteps++;
         try {
-          await _store.remove(entry.id);
+          await _remove(entry.id);
         } finally {
           _expiring.remove(entry.id);
         }
@@ -753,11 +762,11 @@ final class Outbox {
           // Not reached: the flush ended above.
           break;
         case SendDone():
-          await _store.remove(entry.id);
+          await _remove(entry.id);
           _changed();
           sent.add(entry);
         case SendDiscard(:final reason, lane: final wholeLane):
-          await _store.remove(entry.id);
+          await _remove(entry.id);
           _changed();
           dropped.add(DroppedEntry(entry, reason));
           if (wholeLane) {
@@ -766,7 +775,7 @@ final class Outbox {
         case SendRetry(:final reason, :final after):
           final attempts = entry.attempts + 1;
           if (attempts >= maxAttempts) {
-            await _store.remove(entry.id);
+            await _remove(entry.id);
             _changed();
             dropped.add(
               DroppedEntry(
@@ -786,7 +795,7 @@ final class Outbox {
               nextAttemptAt: _now().toUtc().add(wait),
               error: reason,
             );
-            await _store.put(kept);
+            await _put(kept);
             _changed();
             failed.add(kept);
             waitingLanes.add(entry.lane);
@@ -816,6 +825,7 @@ final class Outbox {
     String reason,
   ) async {
     final dropped = <DroppedEntry>[];
+    if (_storing > 0) await _storeDone();
     for (final listed in await _store.loadAll()) {
       if (listed.lane != head.lane) continue;
       // An [add] may be saving a merged payload for this write right now.
@@ -867,13 +877,42 @@ final class Outbox {
   // gone by now or one as it was before. Without an await between this
   // answer and what the caller hands the store, the caller acts on the
   // outbox as it is.
+  //
+  // The list is asked for only when the store is done with every save and
+  // removal this outbox handed it, here and wherever else the outbox goes
+  // on to act on a list. A store may show a change only once its `put` or
+  // `remove` has completed - one that queues its changes and answers a
+  // read from what it has so far, as `FileOutboxStore` does.
   Future<List<OutboxEntry>> _listNow() async {
     while (true) {
+      if (_storing > 0) await _storeDone();
       final steps = _flushSteps;
       final handed = _handed;
       final entries = await _store.loadAll();
       if (steps == _flushSteps && handed == _handed) return entries;
     }
+  }
+
+  Future<void> _storeDone() async {
+    while (_storing > 0) {
+      await (_stored ??= Completer<void>()).future;
+    }
+  }
+
+  Future<void> _put(OutboxEntry entry) => _handOver(_store.put(entry));
+
+  Future<void> _remove(String id) => _handOver(_store.remove(id));
+
+  // Every save and removal goes to the store through here: until the store
+  // is done with it, no new list is asked for. An error of the store is
+  // passed on to the caller.
+  Future<void> _handOver(Future<void> change) {
+    _storing++;
+    return change.whenComplete(() {
+      if (--_storing > 0) return;
+      _stored?.complete();
+      _stored = null;
+    });
   }
 
   Future<SendResult> _attempt(OutboxEntry entry) async {
