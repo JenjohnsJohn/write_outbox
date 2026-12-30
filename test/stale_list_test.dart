@@ -16,6 +16,12 @@ Map<String, Object?>? mergeProfile(OutboxEntry waiting, OutboxEntry added) {
 // itself is waiting for the list of the store. The store here hands out
 // the list as it was when the call began - what a database does that
 // answers a read after a later write.
+//
+// The last three groups hold the first list of a call late: the one a
+// flush, `removeAll` / `removeLane` and the drop of a refused lane go
+// through write by write. Each of them asks the store again for every
+// write, so a late first list costs nothing but the writes added while it
+// was read.
 void main() {
   final start = DateTime.utc(2026, 12, 26, 9);
   final later = start.add(const Duration(minutes: 10));
@@ -584,6 +590,257 @@ void main() {
 
       expect(report.waiting, 0);
       expect(report.isDrained, isTrue);
+    });
+  });
+
+  group('a flush that reads its list while the app', () {
+    test('adds a write leaves it to the next flush and counts it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'y'}, id: 'm'),
+      );
+
+      expect([for (final entry in requests) entry.id], ['n']);
+      expect(report.waiting, 1);
+      expect(await waiting(), ['m booking.note default {text: y}']);
+
+      await outbox.flush();
+      expect([for (final entry in requests) entry.id], ['n', 'm']);
+    });
+
+    test('takes a write back makes no request for it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      await outbox.add('booking.note', {'text': 'y'}, id: 'm');
+
+      final report = await readingLate(outbox.flush, () => outbox.remove('n'));
+
+      expect([for (final entry in requests) entry.id], ['m']);
+      expect([for (final entry in report.sent) entry.id], ['m']);
+      expect(report.isDrained, isTrue);
+    });
+
+    test('replaces a write by its id sends the new payload', () async {
+      await outbox.add('booking.note', {'text': 'old'}, id: 'n');
+
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'new'}, id: 'n'),
+      );
+
+      expect(requests.single.payload, {'text': 'new'});
+      expect(report.sent.single.payload, {'text': 'new'});
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('moves a write out of the lane that is flushed does not send '
+        'it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+
+      final report = await readingLate(
+        () => outbox.flush(lane: 'a'),
+        () => outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'b'),
+      );
+
+      expect(requests, isEmpty);
+      expect(report.waiting, 1);
+      expect(await waiting(), ['n booking.note b {text: x}']);
+    });
+  });
+
+  group('a removeAll or removeLane that reads its list while the app', () {
+    test('adds a write leaves that write in the outbox', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+
+      final removed = await readingLate(
+        outbox.removeAll,
+        () => outbox.add('booking.note', {'text': 'y'}, id: 'm'),
+      );
+
+      // What the doc comment of removeAll says: await the call before the
+      // app adds again.
+      expect([for (final entry in removed) entry.id], ['n']);
+      expect(await waiting(), ['m booking.note default {text: y}']);
+    });
+
+    test('adds a write to the lane leaves that write in the lane', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+
+      final removed = await readingLate(
+        () => outbox.removeLane('a'),
+        () => outbox.add('booking.note', {'text': 'y'}, id: 'm', lane: 'a'),
+      );
+
+      expect([for (final entry in removed) entry.id], ['n']);
+      expect(await waiting(), ['m booking.note a {text: y}']);
+    });
+
+    test('takes a write back lists it once, in the call that took '
+        'it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      await outbox.add('booking.note', {'text': 'y'}, id: 'm');
+      late bool single;
+
+      final removed = await readingLate(
+        outbox.removeAll,
+        () async => single = await outbox.remove('n'),
+      );
+
+      expect(single, isTrue);
+      expect([for (final entry in removed) entry.id], ['m']);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('replaces a write by its id returns the new payload', () async {
+      await outbox.add('booking.note', {'text': 'old'}, id: 'n');
+
+      final removed = await readingLate(
+        outbox.removeAll,
+        () => outbox.add('booking.note', {'text': 'new'}, id: 'n'),
+      );
+
+      expect(removed.single.payload, {'text': 'new'});
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('moves a write into the lane does not take it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'b');
+
+      final removed = await readingLate(
+        () => outbox.removeLane('a'),
+        () => outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a'),
+      );
+
+      // The list had it in lane b, so the call never asked for it.
+      expect(removed, isEmpty);
+      expect(await waiting(), ['n booking.note a {text: x}']);
+    });
+
+    test('moves a write out of the lane leaves it where it is', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+
+      final removed = await readingLate(
+        () => outbox.removeLane('a'),
+        () => outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'b'),
+      );
+
+      expect(removed, isEmpty);
+      expect(await waiting(), ['n booking.note b {text: x}']);
+    });
+  });
+
+  group('the drop of a refused lane that reads its list while the app', () {
+    const lane = 'booking:42';
+
+    // A booking the backend refuses, with two notes behind it. The flush
+    // reads the list and the booking before its request; the third read is
+    // the list of the lane drop.
+    setUp(() async {
+      await outbox.add('booking.create', {'slot': 1}, id: 'h', lane: lane);
+      await outbox.add('booking.note', {'text': 'a'}, id: 'n1', lane: lane);
+      await outbox.add('booking.note', {'text': 'b'}, id: 'n2', lane: lane);
+      answer = (entry) async => entry.type == 'booking.create'
+          ? const SendResult.discardLane('slot taken')
+          : const SendResult.done();
+    });
+
+    List<String> dropped(FlushReport report) => [
+      for (final drop in report.dropped)
+        '${drop.entry.id} ${drop.entry.payload} ${drop.behind}',
+    ];
+
+    test('does nothing drops the booking and both notes', () async {
+      final report = await readingLate(outbox.flush, () async {}, skip: 2);
+
+      expect(dropped(report), [
+        'h {slot: 1} null',
+        'n1 {text: a} h',
+        'n2 {text: b} h',
+      ]);
+      expect([for (final entry in requests) entry.id], ['h']);
+      expect(report.isDrained, isTrue);
+    });
+
+    test('takes a note back does not report that note', () async {
+      late bool removed;
+
+      final report = await readingLate(
+        outbox.flush,
+        () async => removed = await outbox.remove('n1'),
+        skip: 2,
+      );
+
+      expect(removed, isTrue);
+      expect(dropped(report), ['h {slot: 1} null', 'n2 {text: b} h']);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('replaces a note by its id reports the new text', () async {
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'c'}, id: 'n1', lane: lane),
+        skip: 2,
+      );
+
+      expect(dropped(report), [
+        'h {slot: 1} null',
+        'n1 {text: c} h',
+        'n2 {text: b} h',
+      ]);
+      expect([for (final entry in requests) entry.id], ['h']);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('moves a note to another lane by its id sends it from '
+        'there', () async {
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'a'}, id: 'n1', lane: 'x'),
+        skip: 2,
+      );
+
+      expect(dropped(report), ['h {slot: 1} null', 'n2 {text: b} h']);
+      expect([for (final entry in requests) entry.id], ['h', 'n1']);
+      expect(report.sent.single.lane, 'x');
+    });
+
+    test('adds a note to the lane keeps that note, which is sent by the '
+        'next flush', () async {
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'c'}, id: 'n3', lane: lane),
+        skip: 2,
+      );
+
+      expect(dropped(report), [
+        'h {slot: 1} null',
+        'n1 {text: a} h',
+        'n2 {text: b} h',
+      ]);
+      expect(report.waiting, 1);
+      expect(await waiting(), ['n3 booking.note $lane {text: c}']);
+
+      await outbox.flush();
+      expect([for (final entry in requests) entry.id], ['h', 'n3']);
+    });
+
+    test('merges into a note of the lane does not bring the note '
+        'back', () async {
+      await outbox.add('profile.update', {'name': 'A'}, id: 'p', lane: lane);
+      late FlushReport report;
+
+      // The other way round: the add waits for its list and the whole
+      // flush, with the lane drop, runs meanwhile.
+      final added = await readingLate(
+        () => outbox.add('profile.update', {'city': 'X'}, lane: lane),
+        () async => report = await outbox.flush(),
+      );
+
+      expect(dropped(report).last, 'p {name: A} h');
+      expect(added.id, isNot('p'));
+      expect(added.payload, {'city': 'X'});
+      expect(await waiting(), ['${added.id} profile.update $lane {city: X}']);
     });
   });
 }
