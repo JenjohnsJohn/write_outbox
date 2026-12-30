@@ -11,23 +11,33 @@ Map<String, Object?>? mergeProfile(OutboxEntry waiting, OutboxEntry added) {
   return {...waiting.payload, ...added.payload};
 }
 
-// What the app does to the outbox while an `add` with a coalesce hook, or
-// `dropExpired`, is waiting for the list of the store. The store here
-// hands out the list as it was when the call began - what a database does
-// that answers a read after a later write.
+// What the app or a flush does to the outbox while an `add` with a coalesce
+// hook, `dropExpired`, `remove` and the calls built on it, or the flush
+// itself is waiting for the list of the store. The store here hands out
+// the list as it was when the call began - what a database does that
+// answers a read after a later write.
 void main() {
   final start = DateTime.utc(2026, 12, 26, 9);
   final later = start.add(const Duration(minutes: 10));
   late DateTime now;
   late _LateListStore store;
   late Outbox outbox;
+  // What the sender was asked to send, and what it answers: `done` unless
+  // a test puts its own answer here.
+  late List<OutboxEntry> requests;
+  late Future<SendResult> Function(OutboxEntry entry) answer;
 
   setUp(() {
     now = start;
     store = _LateListStore(InMemoryOutboxStore());
+    requests = [];
+    answer = (_) async => const SendResult.done();
     outbox = Outbox(
       store: store,
-      send: (_) async => const SendResult.done(),
+      send: (entry) {
+        requests.add(entry);
+        return answer(entry);
+      },
       coalesce: mergeProfile,
       now: () => now,
       random: Random(1),
@@ -35,12 +45,14 @@ void main() {
   });
 
   // Starts [call], lets [meanwhile] run while [call] waits for a list that
-  // was read before, and returns what [call] answered.
+  // was read before, and returns what [call] answered. The list that is
+  // late is the first one [call] asks for, or the one after [skip] others.
   Future<T> readingLate<T>(
     Future<T> Function() call,
-    Future<void> Function() meanwhile,
-  ) async {
-    final gate = store.holdNextList();
+    Future<void> Function() meanwhile, {
+    int skip = 0,
+  }) async {
+    final gate = store.holdNextList(skip: skip);
     final calling = call();
     await pumpEventQueue();
     await meanwhile();
@@ -331,6 +343,249 @@ void main() {
       expect(await outbox.pending(), isEmpty);
     });
   });
+
+  group('a remove that reads the list while', () {
+    test('a flush delivers the write answers false', () async {
+      await outbox.add('booking.cancel', {'id': 42}, id: 'c');
+      late FlushReport report;
+      final events = <void>[];
+      final listening = outbox.changes.listen(events.add);
+
+      final removed = await readingLate(
+        () => outbox.remove('c'),
+        () async => report = await outbox.flush(),
+      );
+      await pumpEventQueue();
+      await listening.cancel();
+
+      expect([for (final entry in report.sent) entry.id], ['c']);
+      expect(removed, isFalse);
+      // The delivery, and nothing for a write that was no longer there.
+      expect(events, hasLength(1));
+    });
+
+    test('a flush takes the write up and the attempt fails leaves no '
+        'write behind', () async {
+      await outbox.add('booking.cancel', {'id': 42}, id: 'c');
+      final response = Completer<SendResult>();
+      answer = (_) => response.future;
+      late Future<FlushReport> flushing;
+
+      final removed = await readingLate(() => outbox.remove('c'), () async {
+        flushing = outbox.flush();
+        await pumpEventQueue();
+        expect(requests, hasLength(1));
+      });
+      response.complete(const SendResult.retry('timeout'));
+      final report = await flushing;
+
+      expect(removed, isTrue);
+      expect(report.failed, isEmpty);
+      expect(report.waiting, 0);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('the app replaces the write by its id takes the new one', () async {
+      await outbox.add('booking.note', {'text': 'old'}, id: 'n');
+
+      final removed = await readingLate(
+        () => outbox.removeAll(),
+        () => outbox.add('booking.note', {'text': 'new'}, id: 'n'),
+        skip: 1,
+      );
+
+      expect(removed.single.payload, {'text': 'new'});
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('the app moves the write to another lane by its id leaves it '
+        'there', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+
+      final removed = await readingLate(
+        () => outbox.removeLane('a'),
+        () => outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'b'),
+        skip: 1,
+      );
+
+      expect(removed, isEmpty);
+      expect(await waiting(), ['n booking.note b {text: x}']);
+    });
+
+    test('a flush sends the write and the app moves it to another lane '
+        'keeps the moved write', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+      final response = Completer<SendResult>();
+      answer = (_) => response.future;
+      late Future<FlushReport> flushing;
+
+      final removed = await readingLate(() => outbox.removeLane('a'), () async {
+        flushing = outbox.flush();
+        await pumpEventQueue();
+        expect(requests, hasLength(1));
+        await outbox.add('booking.note', {'text': 'y'}, id: 'n', lane: 'b');
+      });
+      response.complete(const SendResult.done());
+      final report = await flushing;
+
+      // The answer belongs to the write as it was; the one in lane b has
+      // not been sent and is not the call's to take.
+      expect(removed, isEmpty);
+      expect(report.sent, isEmpty);
+      expect(await waiting(), ['n booking.note b {text: y}']);
+    });
+
+    test('the request of that write fails takes it back and has no '
+        'failed attempt reported', () async {
+      await outbox.add('booking.cancel', {'id': 42}, id: 'c');
+      final response = Completer<SendResult>();
+      answer = (_) => response.future;
+      final flushing = outbox.flush();
+      await pumpEventQueue();
+      late FlushReport report;
+
+      final removed = await readingLate(() => outbox.remove('c'), () async {
+        response.complete(const SendResult.retry('timeout'));
+        report = await flushing;
+      });
+
+      expect(removed, isTrue);
+      expect(report.failed, isEmpty);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('the app takes the same write back answers true once', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      late bool second;
+
+      final first = await readingLate(
+        () => outbox.remove('n'),
+        () async => second = await outbox.remove('n'),
+      );
+
+      expect([first, second], [false, true]);
+    });
+
+    test('nothing happens reads the store once', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      final reads = store.reads;
+
+      final removed = await readingLate(() => outbox.remove('n'), () async {});
+
+      expect(removed, isTrue);
+      expect(store.reads - reads, 1);
+    });
+  });
+
+  group('a flush that reads a write while the app', () {
+    // A flush reads the list, then the write it is about to send.
+    test('replaces it by its id sends the new payload', () async {
+      await outbox.add('booking.note', {'text': 'old'}, id: 'n');
+
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'new'}, id: 'n'),
+        skip: 1,
+      );
+
+      expect(
+        [for (final entry in requests) entry.payload],
+        [
+          {'text': 'new'},
+        ],
+      );
+      expect(report.sent.single.payload, {'text': 'new'});
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('takes it back makes no request', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      late bool removed;
+
+      final report = await readingLate(
+        outbox.flush,
+        () async => removed = await outbox.remove('n'),
+        skip: 1,
+      );
+
+      expect(removed, isTrue);
+      expect(requests, isEmpty);
+      expect(report.sent, isEmpty);
+    });
+
+    test('moves it to another lane by its id leaves it to a flush of '
+        'that lane', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+
+      final report = await readingLate(
+        () => outbox.flush(lane: 'a'),
+        () => outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'b'),
+        skip: 1,
+      );
+
+      expect(requests, isEmpty);
+      expect(report.waiting, 1);
+      expect(await waiting(), ['n booking.note b {text: x}']);
+    });
+
+    test('lets a write get too old drops it without a request', () async {
+      await outbox.add('booking.late', {'minutes': 10}, id: 'l');
+
+      final report = await readingLate(outbox.flush, () async {
+        await outbox.add(
+          'booking.late',
+          {'minutes': 10},
+          id: 'l',
+          expiresAt: later,
+        );
+        now = later;
+      }, skip: 1);
+
+      expect(requests, isEmpty);
+      expect(report.dropped.single.expired, isTrue);
+    });
+
+    test('does nothing reads the store three times for one write', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      final reads = store.reads;
+
+      await readingLate(outbox.flush, () async {}, skip: 1);
+
+      // The list, the write before its request, the count at the end.
+      expect(store.reads - reads, 3);
+      expect(requests, hasLength(1));
+    });
+  });
+
+  group('a flush that counts what is left while the app', () {
+    test('adds a write counts it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+
+      final report = await readingLate(
+        outbox.flush,
+        () => outbox.add('booking.note', {'text': 'y'}, id: 'm'),
+        skip: 2,
+      );
+
+      expect([for (final entry in report.sent) entry.id], ['n']);
+      expect(report.waiting, 1);
+      expect(report.isDrained, isFalse);
+    });
+
+    test('takes a write back does not count it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+      await outbox.add('booking.note', {'text': 'y'}, id: 'm', lane: 'b');
+
+      final report = await readingLate(
+        () => outbox.flush(lane: 'a'),
+        () => outbox.remove('m'),
+        skip: 2,
+      );
+
+      expect(report.waiting, 0);
+      expect(report.isDrained, isTrue);
+    });
+  });
 }
 
 /// A store that can hand out one list late: read when `loadAll` was
@@ -340,19 +595,26 @@ final class _LateListStore implements OutboxStore {
 
   final OutboxStore _inner;
   Completer<void>? _gate;
+  int _skip = 0;
 
   /// How often `loadAll` was called.
   int reads = 0;
 
-  /// The next `loadAll` waits for the returned completer; the ones after
-  /// it answer at once.
-  Completer<void> holdNextList() => _gate = Completer<void>();
+  /// The next `loadAll`, or the one after [skip] others, waits for the
+  /// returned completer; the ones before and after it answer at once.
+  Completer<void> holdNextList({int skip = 0}) {
+    _skip = skip;
+    return _gate = Completer<void>();
+  }
 
   @override
   Future<List<OutboxEntry>> loadAll() async {
     reads++;
-    final gate = _gate;
-    _gate = null;
+    Completer<void>? gate;
+    if (_gate != null && _skip-- == 0) {
+      gate = _gate;
+      _gate = null;
+    }
     final entries = await _inner.loadAll();
     await gate?.future;
     return entries;
