@@ -585,8 +585,11 @@ void main() {
 
     final removing = outbox.remove(first.id);
     await pumpEventQueue();
-    final second = await outbox.add('profile.update', {'city': 'X'});
+    // The add waits for the store to be done with the removal.
+    final adding = outbox.add('profile.update', {'city': 'X'});
+    await pumpEventQueue();
     gated.removeGate!.complete();
+    final second = await adding;
 
     expect(await removing, isTrue);
     expect(second.id, isNot(first.id));
