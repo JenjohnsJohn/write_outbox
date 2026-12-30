@@ -698,10 +698,14 @@ moving it. `add` can be called while a flush runs, so a store whose `put` and
 
 `loadAll` may take its time, and may answer with the list as it was when it
 was called: where the outbox goes on to send, merge or remove something, it
-reads again when a write was saved or taken back through it meanwhile. What
-it does expect is that a `loadAll` called after a `put` or `remove` was
-called shows that change. `pending`, `pendingByLane` and `nextDue` pass on
-what the store answers.
+reads again when a write was saved or taken back through it meanwhile. A
+change has to be in the list once the future of its `put` or `remove` has
+completed, not earlier - a store may queue its changes and answer a read
+from what it has so far, as `FileOutboxStore` does while it writes its
+file. The outbox asks for such a list only when the store is done with
+every save and removal it was handed. `pending`, `pendingByLane` and
+`nextDue` do not wait: they pass on what the store answers, so a write
+whose `add` has not completed yet may be missing from them.
 
 ## Design decisions
 
