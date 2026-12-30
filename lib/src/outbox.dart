@@ -367,19 +367,27 @@ final class Outbox {
   Future<OutboxEntry?> _take(String id, {String? lane}) async {
     // Set before the store is called, for the same reason as in [add]: the
     // flush must not put the write back while it is being removed here.
-    if (id == _sendingId) {
+    // With [lane] the write may be in another lane by now and stay, so
+    // that waits for the list.
+    if (lane == null && id == _sendingId) {
       _removedWhileSending = true;
       _replacedWhileSending = false;
     }
     _removing.add(id);
     try {
       OutboxEntry? waiting;
-      for (final entry in await _store.loadAll()) {
+      for (final entry in await _listNow()) {
         if (entry.id == id && (lane == null || entry.lane == lane)) {
           waiting = entry;
         }
       }
+      // No await from here until the store is called.
       if (waiting != null) {
+        // The flush may have taken the write up after this call began.
+        if (id == _sendingId) {
+          _removedWhileSending = true;
+          _replacedWhileSending = false;
+        }
         _handed++;
         await _store.remove(id);
         _changed();
@@ -789,7 +797,7 @@ final class Outbox {
 
     // Counted at the end and not along the way: the app may have added or
     // taken back writes while the requests were running.
-    final waiting = (await _store.loadAll()).length;
+    final waiting = (await _listNow()).length;
     return FlushReport(
       sent: sent,
       dropped: dropped,
@@ -847,10 +855,25 @@ final class Outbox {
   }
 
   Future<OutboxEntry?> _current(String id) async {
-    for (final entry in await _store.loadAll()) {
+    for (final entry in await _listNow()) {
       if (entry.id == id) return entry;
     }
     return null;
+  }
+
+  // The list of the store, read again for as long as the flush moved on or
+  // the app had a write saved or taken back while it was read: a store may
+  // answer with the list from before that, which shows a write that is
+  // gone by now or one as it was before. Without an await between this
+  // answer and what the caller hands the store, the caller acts on the
+  // outbox as it is.
+  Future<List<OutboxEntry>> _listNow() async {
+    while (true) {
+      final steps = _flushSteps;
+      final handed = _handed;
+      final entries = await _store.loadAll();
+      if (steps == _flushSteps && handed == _handed) return entries;
+    }
   }
 
   Future<SendResult> _attempt(OutboxEntry entry) async {

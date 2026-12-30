@@ -1,3 +1,33 @@
+## 0.10.1
+
+Fixes for a store that answers `loadAll` with the list from before a later
+change, as a database can. None of this was seen with `InMemoryOutboxStore`
+or `FileOutboxStore`.
+
+- Fixed: a flush that was reading a write before its request while the app
+  replaced that write by its id sent the old payload and, when the backend
+  accepted it, removed the new one. A write the app took back at that
+  moment was sent all the same. The flush now reads again and sends the
+  write as it is, or not at all.
+- Fixed: `remove` answered `true` for a write that a flush delivered while
+  `remove` was reading the list, and `changes` fired for it. It answers
+  `false`.
+- Fixed: a write could come back after `remove` had answered `true`: the
+  flush took the write up while `remove` was reading the list, and when
+  that attempt failed the write was saved again for another try.
+- Fixed: `removeLane` and `removeAll` returned a write as it was before the
+  app replaced it by its id while they read, and `removeLane` took a write
+  the app had moved to another lane at that moment.
+- Fixed: `removeLane` for the old lane of a write that was on its way and
+  had just been moved to another lane by its id made the flush treat the
+  moved write as taken back: when the backend accepted the request, the
+  moved write was removed unsent.
+- Fixed: `FlushReport.waiting` did not count a write that was added while
+  the flush read the list for that number, and counted one that was taken
+  back, so `isDrained` could be wrong in both directions.
+- `pending`, `pendingByLane` and `nextDue` are unchanged: they answer with
+  what the store answers.
+
 ## 0.10.0
 
 - `SendResult.discardLane(reason)`: the backend will never accept this

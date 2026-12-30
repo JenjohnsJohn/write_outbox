@@ -696,6 +696,13 @@ they were first saved, and `put` with a known id replaces the entry without
 moving it. `add` can be called while a flush runs, so a store whose `put` and
 `remove` read, change and write back should not let two of them interleave.
 
+`loadAll` may take its time, and may answer with the list as it was when it
+was called: where the outbox goes on to send, merge or remove something, it
+reads again when a write was saved or taken back through it meanwhile. What
+it does expect is that a `loadAll` called after a `put` or `remove` was
+called shows that change. `pending`, `pendingByLane` and `nextDue` pass on
+what the store answers.
+
 ## Design decisions
 
 - **At-least-once, not exactly-once.** If the response to a successful request

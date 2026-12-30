@@ -10,6 +10,11 @@ import 'outbox_entry.dart';
 /// `Outbox.remove` may call it while that flush is waiting for the backend.
 /// A store whose [put] and [remove] read, change and write back has to run
 /// them one after the other, the way `FileOutboxStore` does.
+///
+/// [loadAll] may answer with the entries as they were when it was called;
+/// the outbox reads again when it saved or removed one meanwhile. A
+/// [loadAll] that is called after a [put] or [remove] was called has to
+/// show that change.
 abstract interface class OutboxStore {
   /// All entries, in the order in which they were first saved.
   Future<List<OutboxEntry>> loadAll();
