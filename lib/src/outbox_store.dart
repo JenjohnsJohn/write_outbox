@@ -12,9 +12,10 @@ import 'outbox_entry.dart';
 /// them one after the other, the way `FileOutboxStore` does.
 ///
 /// [loadAll] may answer with the entries as they were when it was called;
-/// the outbox reads again when it saved or removed one meanwhile. A
-/// [loadAll] that is called after a [put] or [remove] was called has to
-/// show that change.
+/// the outbox reads again when it saved or removed one meanwhile. A change
+/// has to be in the list once the future of its [put] or [remove] has
+/// completed, not earlier: where the outbox goes on to act on a list, it
+/// asks for it only when the store is done with what it was handed.
 abstract interface class OutboxStore {
   /// All entries, in the order in which they were first saved.
   Future<List<OutboxEntry>> loadAll();
