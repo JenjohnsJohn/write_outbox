@@ -85,11 +85,16 @@ final class Outbox {
   // flush is sending or still settling in the store; [_flushSteps] moves
   // each time the flush takes a write up or is done with one, so a list
   // that was read across such a step is known to be out of date.
-  // [_removing] holds the ids [remove] is working on, [_merging] the ids a
-  // merged payload is being saved for.
+  // [_removing] holds the ids [remove] is working on, each with the lane
+  // the call is limited to or `null`; [_merging] the ids a merged payload
+  // is being saved for.
   String? _busyId;
   int _flushSteps = 0;
-  final List<String> _removing = [];
+  final List<(String, String?)> _removing = [];
+
+  // The lanes [removeLane] is emptying right now, from its call until it
+  // has taken the last write; `null` stands for every lane, [removeAll].
+  final List<String?> _emptying = [];
   final Map<String, Future<void>> _merging = {};
 
   // The ids of writes that are being removed because they are too old, by
@@ -218,6 +223,9 @@ final class Outbox {
   /// example cancels a booking that was made offline. Later writes in the
   /// same lane are no longer held back by it.
   ///
+  /// From this call on a [flush] that is running starts no request for the
+  /// write, also while the store has not answered this call yet.
+  ///
   /// A request that is already on its way cannot be called back. When the
   /// write is being sent at that moment, it is removed and will not be
   /// tried again, but the backend may still receive it; the [flush] that is
@@ -241,7 +249,8 @@ final class Outbox {
   /// Each write is taken back the way [remove] does it, and [changes] fires
   /// for each. A write of the lane that is being sent at that moment is
   /// removed and in the list, but its request cannot be called back; the
-  /// [flush] that is running reports it as [remove] describes.
+  /// [flush] that is running reports it as [remove] describes. It starts no
+  /// request for another write of the lane while this call runs.
   ///
   /// The list is empty when the lane had no writes. A write that is added
   /// to the lane while this call runs may stay in the outbox: await the
@@ -279,16 +288,24 @@ final class Outbox {
   // Every write, or every write of [lane].
   Future<List<OutboxEntry>> _takeAll(String? lane) async {
     final removed = <OutboxEntry>[];
-    if (_storing > 0) await _storeDone();
-    for (final listed in await _store.loadAll()) {
-      if (lane != null && listed.lane != lane) continue;
-      // Taken one by one, so a write the flush is sending right now gets
-      // the same care as in [remove]. The entry comes from the store at
-      // that moment: the app may have replaced it since the list was read.
-      // A write the app has moved to another lane by its id meanwhile is
-      // not this call's to take.
-      final taken = await _take(listed.id, lane: lane);
-      if (taken != null) removed.add(taken);
+    // From here on a flush starts no request for a write of the lane: the
+    // call takes the writes one by one, and the flush must not get to the
+    // later ones first.
+    _emptying.add(lane);
+    try {
+      if (_storing > 0) await _storeDone();
+      for (final listed in await _store.loadAll()) {
+        if (lane != null && listed.lane != lane) continue;
+        // Taken one by one, so a write the flush is sending right now gets
+        // the same care as in [remove]. The entry comes from the store at
+        // that moment: the app may have replaced it since the list was
+        // read. A write the app has moved to another lane by its id
+        // meanwhile is not this call's to take.
+        final taken = await _take(listed.id, lane: lane);
+        if (taken != null) removed.add(taken);
+      }
+    } finally {
+      _emptying.remove(lane);
     }
     return removed;
   }
@@ -339,7 +356,7 @@ final class Outbox {
           if (entry.isExpiredAt(time) &&
               entry.id != _busyId &&
               !_expiring.contains(entry.id) &&
-              !_removing.contains(entry.id))
+              !_isRemoving(entry.id))
             entry,
       ];
       if (expired.isEmpty) return const [];
@@ -380,7 +397,8 @@ final class Outbox {
       _removedWhileSending = true;
       _replacedWhileSending = false;
     }
-    _removing.add(id);
+    final call = (id, lane);
+    _removing.add(call);
     try {
       OutboxEntry? waiting;
       for (final entry in await _listNow()) {
@@ -401,9 +419,21 @@ final class Outbox {
       }
       return waiting;
     } finally {
-      _removing.remove(id);
+      _removing.remove(call);
     }
   }
+
+  bool _isRemoving(String id) => _removing.any((call) => call.$1 == id);
+
+  // Whether a call that is under way takes [entry] back when it gets to
+  // it: [remove] with its id, or [removeLane] and [removeAll] for the lane
+  // it is in.
+  bool _isBeingTakenBack(OutboxEntry entry) =>
+      _emptying.any((lane) => lane == null || lane == entry.lane) ||
+      _removing.any(
+        (call) =>
+            call.$1 == entry.id && (call.$2 == null || call.$2 == entry.lane),
+      );
 
   Future<OutboxEntry> _addOrMerge(OutboxEntry added) async {
     // One at a time: a second add must see what the first one saved, or
@@ -475,7 +505,7 @@ final class Outbox {
   bool _canMergeInto(OutboxEntry waiting, OutboxEntry added) =>
       waiting.attempts == 0 &&
       waiting.id != _busyId &&
-      !_removing.contains(waiting.id) &&
+      !_isRemoving(waiting.id) &&
       !_expiring.contains(waiting.id) &&
       _sameInstant(waiting.expiresAt, added.expiresAt);
 
@@ -692,6 +722,11 @@ final class Outbox {
       // Replaced by its id with a write of another lane since the list was
       // read: no longer this flush's business.
       if (lane != null && entry.lane != lane) continue;
+      // The app is taking this write back and its call has not read the
+      // list yet. The write is the app's from the moment it asked: no
+      // request, and it is not reported as too old either. The call finds
+      // it in the store and returns it.
+      if (_isBeingTakenBack(entry)) continue;
       if (entry.isExpiredAt(_now())) {
         // [dropExpired] is removing this write and reports it.
         if (_expiring.contains(entry.id)) continue;
@@ -840,7 +875,7 @@ final class Outbox {
       // [dropExpired] is removing this write and reports it, or the app
       // is taking it back and knows.
       if (_expiring.contains(listed.id)) continue;
-      if (_removing.contains(listed.id)) continue;
+      if (_isRemoving(listed.id)) continue;
       // The entry comes from the store at that moment, and only when it
       // is still in the lane: the app may have replaced it by its id.
       final taken = await _take(listed.id, lane: head.lane);

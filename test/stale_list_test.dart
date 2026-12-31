@@ -351,7 +351,8 @@ void main() {
   });
 
   group('a remove that reads the list while', () {
-    test('a flush delivers the write answers false', () async {
+    test('a flush runs has no request made for the write and answers '
+        'true', () async {
       await outbox.add('booking.cancel', {'id': 42}, id: 'c');
       late FlushReport report;
       final events = <void>[];
@@ -364,30 +365,29 @@ void main() {
       await pumpEventQueue();
       await listening.cancel();
 
-      expect([for (final entry in report.sent) entry.id], ['c']);
-      expect(removed, isFalse);
-      // The delivery, and nothing for a write that was no longer there.
+      // The app asked first: the flush leaves the write to the call.
+      expect(requests, isEmpty);
+      expect(report.sent, isEmpty);
+      expect(removed, isTrue);
+      // Still in the store when the flush counted.
+      expect(report.waiting, 1);
       expect(events, hasLength(1));
+      expect(await outbox.pending(), isEmpty);
     });
 
-    test('a flush takes the write up and the attempt fails leaves no '
-        'write behind', () async {
+    test('a flush runs does not hold back the write behind it', () async {
       await outbox.add('booking.cancel', {'id': 42}, id: 'c');
-      final response = Completer<SendResult>();
-      answer = (_) => response.future;
-      late Future<FlushReport> flushing;
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n');
+      late FlushReport report;
 
-      final removed = await readingLate(() => outbox.remove('c'), () async {
-        flushing = outbox.flush();
-        await pumpEventQueue();
-        expect(requests, hasLength(1));
-      });
-      response.complete(const SendResult.retry('timeout'));
-      final report = await flushing;
+      final removed = await readingLate(
+        () => outbox.remove('c'),
+        () async => report = await outbox.flush(),
+      );
 
+      expect([for (final request in requests) request.id], ['n']);
+      expect([for (final entry in report.sent) entry.id], ['n']);
       expect(removed, isTrue);
-      expect(report.failed, isEmpty);
-      expect(report.waiting, 0);
       expect(await outbox.pending(), isEmpty);
     });
 
@@ -418,19 +418,37 @@ void main() {
       expect(await waiting(), ['n booking.note b {text: x}']);
     });
 
+    test('the app moves the write to another lane and a flush runs lets '
+        'that flush send it', () async {
+      await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
+      late FlushReport report;
+
+      final removed = await readingLate(() => outbox.removeLane('a'), () async {
+        await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'b');
+        report = await outbox.flush(lane: 'b');
+      }, skip: 1);
+
+      // The call is about lane a; the write is no longer there.
+      expect(removed, isEmpty);
+      expect(report.sent.single.lane, 'b');
+      expect(await outbox.pending(), isEmpty);
+    });
+
     test('a flush sends the write and the app moves it to another lane '
         'keeps the moved write', () async {
       await outbox.add('booking.note', {'text': 'x'}, id: 'n', lane: 'a');
       final response = Completer<SendResult>();
       answer = (_) => response.future;
-      late Future<FlushReport> flushing;
+      // The request is on its way before the lane is emptied: a flush
+      // that started later would leave the write to that call.
+      final flushing = outbox.flush();
+      await pumpEventQueue();
+      expect(requests, hasLength(1));
 
-      final removed = await readingLate(() => outbox.removeLane('a'), () async {
-        flushing = outbox.flush();
-        await pumpEventQueue();
-        expect(requests, hasLength(1));
-        await outbox.add('booking.note', {'text': 'y'}, id: 'n', lane: 'b');
-      });
+      final removed = await readingLate(
+        () => outbox.removeLane('a'),
+        () => outbox.add('booking.note', {'text': 'y'}, id: 'n', lane: 'b'),
+      );
       response.complete(const SendResult.done());
       final report = await flushing;
 

@@ -346,6 +346,14 @@ then goes out with the next flush; `FlushReport.waiting` counts it, so
 replaced or taken back before its turn is sent in its new version, or not at
 all.
 
+What decides is the call, not the store: from the moment `remove`,
+`removeLane` or `removeAll` is called, the flush starts no request for a
+write that call is about, also when the store is still busy and has not
+answered the call yet. Only a request that had already started goes through;
+`remove` describes what the flush reports for it. The flush does not wait for
+the call: a write that is being taken back no longer holds up the ones behind
+it, and `FlushReport.waiting` counts it for as long as the store has it.
+
 ### Lanes
 
 ```dart
