@@ -674,6 +674,9 @@ final class PrefsOutboxStore implements OutboxStore {
   final SharedPreferences prefs;
   static const _key = 'outbox';
 
+  // The change before this one. Each waits for it, so two never overlap.
+  Future<void> _last = Future.value();
+
   @override
   Future<List<OutboxEntry>> loadAll() async => [
     for (final row in prefs.getStringList(_key) ?? const <String>[])
@@ -681,28 +684,43 @@ final class PrefsOutboxStore implements OutboxStore {
   ];
 
   @override
-  Future<void> put(OutboxEntry entry) async {
-    final entries = await loadAll();
+  Future<void> put(OutboxEntry entry) => _change((entries) {
     final index = entries.indexWhere((e) => e.id == entry.id);
     index == -1 ? entries.add(entry) : entries[index] = entry;
-    await _save(entries);
-  }
+  });
 
   @override
-  Future<void> remove(String id) async =>
-      _save((await loadAll())..removeWhere((e) => e.id == id));
+  Future<void> remove(String id) =>
+      _change((entries) => entries.removeWhere((e) => e.id == id));
 
-  Future<void> _save(List<OutboxEntry> entries) => prefs.setStringList(
-    _key,
-    [for (final entry in entries) jsonEncode(entry.toJson())],
-  );
+  Future<void> _change(void Function(List<OutboxEntry> entries) change) {
+    Future<void> run() async {
+      final entries = await loadAll();
+      change(entries);
+      await prefs.setStringList(_key, [
+        for (final entry in entries) jsonEncode(entry.toJson()),
+      ]);
+    }
+
+    // A change that failed has told its caller; the next one still runs.
+    return _last = _last.then((_) => run(), onError: (Object _) => run());
+  }
 }
 ```
 
 The two rules a store has to keep: `loadAll` returns entries in the order
 they were first saved, and `put` with a known id replaces the entry without
-moving it. `add` can be called while a flush runs, so a store whose `put` and
-`remove` read, change and write back should not let two of them interleave.
+moving it.
+
+`put` and `remove` here read the list, change it and write it back, so two
+of them must not overlap: each would write its own copy of the list and the
+later one would undo the other. It does happen - `add` can be called while
+a flush removes what it has just sent, and an app may add two writes
+without awaiting the first. That is what `_last` is for: every change
+starts when the one before it is done. `FileOutboxStore` does the same. A
+store on a database that changes one row per call does not need it.
+`test/readme_store_test.dart` runs this class against a stand-in for the
+plugin.
 
 `loadAll` may take its time, and may answer with the list as it was when it
 was called: where the outbox goes on to send, merge or remove something, it
