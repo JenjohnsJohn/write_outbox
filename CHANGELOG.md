@@ -18,6 +18,13 @@
   a delivery.
 - A request that had started before the call is not called back, as
   before.
+- README: the example store under "Your own store" let two changes
+  overlap. Copied as it was, it could lose a write that was added while a
+  flush removed another one, bring back a write that had been delivered,
+  and keep only the last of several writes added without awaiting each
+  one. Its changes now run one after the other, and a test runs the class
+  as the README shows it. Nothing in the package itself changed for this;
+  an app that copied the example should take the new one.
 
 ## 0.10.1
 
