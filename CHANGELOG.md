@@ -1,3 +1,24 @@
+## 0.10.2
+
+- Fixed: a write the app took back with `remove` while a flush was busy
+  with the write in front of it could still be sent. The call was waiting
+  for the store, the flush got to the write first and started its request;
+  `remove` answered `true` all the same. It happens with `FileOutboxStore`
+  while it writes its file, and with `InMemoryOutboxStore` when `remove`
+  is called right after an answer came in. From the call on the flush now
+  starts no request for that write.
+- The same for `removeLane` and `removeAll`: a flush that is running
+  starts no request for a write of the lane, or for any write, while the
+  call takes them one by one. Before, it could send the ones the call had
+  not got to yet.
+- Changed with it: a write that is too old and being taken back at that
+  moment is returned by the call and not listed in `FlushReport.dropped`,
+  and a `remove` that was called before a flush started on its write
+  answers `true` with no request made, where it could answer `false` after
+  a delivery.
+- A request that had started before the call is not called back, as
+  before.
+
 ## 0.10.1
 
 Fixes for a store that answers `loadAll` with the list from before a later
