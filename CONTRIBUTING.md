@@ -44,12 +44,15 @@ dart analyze --fatal-infos
 dart test
 dart run example/write_outbox_example.dart
 dart doc --dry-run
+dart pub publish --dry-run
 ```
 
-CI runs the same steps on Dart 3.10 and on stable, so please do not use a
-language feature or a core library member that is newer than 3.10. A second
-job runs [pana](https://pub.dev/packages/pana) and fails when the package
-would lose a point of its pub.dev score.
+CI runs these steps on stable, and the analyzer, the tests and the example
+on Dart 3.10 too, so please do not use a language feature or a core library
+member that is newer than 3.10. The last step uploads nothing; it only says
+whether the package could be published. A second job runs
+[pana](https://pub.dev/packages/pana) and fails when the package would lose
+a point of its pub.dev score.
 
 ## Tests
 
@@ -70,6 +73,11 @@ Every change in behaviour comes with a test that fails without it.
 - **The order within a lane** is the promise most apps rely on. When a change
   touches `flush`, check the order of the sender's calls and not only the
   final state of the store.
+- **The example is tested.** `test/example_test.dart` starts
+  `example/write_outbox_example.dart` and compares what it prints, line for
+  line. When a change makes the example print something else, change the
+  expected lines in the same pull request. The file runs on the Dart VM
+  only, because it starts a process.
 
 ## The public API
 
