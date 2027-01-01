@@ -814,11 +814,19 @@ dart analyze --fatal-infos
 dart test
 dart run example/write_outbox_example.dart
 dart doc --dry-run
+dart pub publish --dry-run
 ```
 
-CI runs the same steps on the oldest supported SDK and on stable, and a
-second job runs [pana](https://pub.dev/packages/pana) - the analysis behind
-the pub.dev score - and fails when a point is lost.
+CI runs these steps on stable. On the oldest supported SDK it runs the
+analyzer, the tests and the example; the format, the docs and the publish
+check are left to stable. A second job runs
+[pana](https://pub.dev/packages/pana) - the analysis behind the pub.dev
+score - and fails when a point is lost.
+
+`dart test` starts the example as well: `test/example_test.dart` reads what
+it prints, line for line, so a change of the example's output is made there
+too. `test/docs_checks_test.dart` compares the list above with the steps in
+`.github/workflows/ci.yml`.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says what fits the package, how the
 tests handle time, and what a pull request needs.
