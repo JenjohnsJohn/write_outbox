@@ -350,9 +350,16 @@ What decides is the call, not the store: from the moment `remove`,
 `removeLane` or `removeAll` is called, the flush starts no request for a
 write that call is about, also when the store is still busy and has not
 answered the call yet. Only a request that had already started goes through;
-`remove` describes what the flush reports for it. The flush does not wait for
-the call: a write that is being taken back no longer holds up the ones behind
-it, and `FlushReport.waiting` counts it for as long as the store has it.
+`remove` describes what the flush reports for it. A write that is being
+taken back no longer holds up the ones behind it in its lane.
+
+What the flush does wait for is the store. It reads the list only when the
+store has finished every save and removal it was handed, so while a slow
+store is busy with a removal the flush starts no request, in that lane or in
+another, and goes on when the store has answered. `FlushReport.waiting` is
+counted after that as well: a write whose removal the store has finished is
+not in it. When the store fails the removal, the error is the call's, the
+write is still in the outbox, and a flush sends it like any other.
 
 ### Lanes
 
