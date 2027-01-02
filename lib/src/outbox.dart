@@ -963,7 +963,9 @@ final class Outbox {
   String _newId() {
     final time = _now().microsecondsSinceEpoch.toRadixString(36);
     final count = (_idCounter++).toRadixString(36);
-    final noise = _random.nextInt(1 << 32).toRadixString(36);
+    // Written out, not `1 << 32`: compiled to JavaScript a shift is done on
+    // 32 bits and gives 0, which `nextInt` refuses.
+    final noise = _random.nextInt(0x100000000).toRadixString(36);
     return '$time-$count-$noise';
   }
 }
