@@ -305,7 +305,7 @@ void main() {
       expect([for (final entry in removed) entry.id], ['b', 'c']);
       expect(await waiting(), isEmpty);
     });
-  });
+  }, testOn: 'vm');
 }
 
 /// Passes every call on, can hold one removal back until the test lets it

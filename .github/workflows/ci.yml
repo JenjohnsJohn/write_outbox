@@ -42,6 +42,12 @@ jobs:
       - name: Test
         run: dart test
 
+      # The core is meant to work on the web too. The tests that need
+      # dart:io are marked for the VM and are skipped here.
+      - name: Test, compiled to JavaScript
+        if: matrix.sdk == 'stable'
+        run: dart test -p node
+
       - name: Run the example
         run: dart run example/write_outbox_example.dart
 

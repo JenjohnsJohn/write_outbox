@@ -453,7 +453,7 @@ void main() {
       );
       expect(await waiting(outbox), ['a a {}']);
     });
-  });
+  }, testOn: 'vm');
 }
 
 /// A store whose changes wait in a queue and whose list shows only the

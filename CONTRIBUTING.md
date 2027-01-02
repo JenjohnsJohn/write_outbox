@@ -42,6 +42,7 @@ dart pub get
 dart format --output=none --set-exit-if-changed .
 dart analyze --fatal-infos
 dart test
+dart test -p node
 dart run example/write_outbox_example.dart
 dart doc --dry-run
 dart pub publish --dry-run
@@ -49,7 +50,9 @@ dart pub publish --dry-run
 
 CI runs these steps on stable, and the analyzer, the tests and the example
 on Dart 3.10 too, so please do not use a language feature or a core library
-member that is newer than 3.10. The last step uploads nothing; it only says
+member that is newer than 3.10. `dart test -p node` runs the tests compiled
+to JavaScript and needs [Node.js](https://nodejs.org); without it, leave
+the step to CI. The last step uploads nothing; it only says
 whether the package could be published. A second job runs
 [pana](https://pub.dev/packages/pana) and fails when the package would lose
 a point of its pub.dev score.
@@ -85,6 +88,13 @@ Every change in behaviour comes with a test that fails without it.
   Calls that overlap a flush are run on `FileOutboxStore` too, in
   `test/take_back_file_store_test.dart`: there the file is really being
   written while the flush goes on, and a second store reads it afterwards.
+- **The web.** The main library has to work compiled to JavaScript, where
+  an `int` is a double: a shift works on 32 bits (`1 << 32` is 0) and
+  whole numbers are exact up to 2^53 only. CI runs the tests that way too.
+  A test that needs `dart:io` - the file store, a temporary folder, a
+  process - says so, with `@TestOn('vm')` for a whole file or
+  `testOn: 'vm'` for a group, or it fails there. `test/new_id_test.dart`
+  is the test of the one place that went wrong this way.
 - **The order within a lane** is the promise most apps rely on. When a change
   touches `flush`, check the order of the sender's calls and not only the
   final state of the store.

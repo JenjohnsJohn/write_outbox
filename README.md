@@ -819,14 +819,17 @@ dart pub get
 dart format --output=none --set-exit-if-changed .
 dart analyze --fatal-infos
 dart test
+dart test -p node
 dart run example/write_outbox_example.dart
 dart doc --dry-run
 dart pub publish --dry-run
 ```
 
 CI runs these steps on stable. On the oldest supported SDK it runs the
-analyzer, the tests and the example; the format, the docs and the publish
-check are left to stable. A second job runs
+analyzer, the tests and the example; the format, the tests compiled to
+JavaScript, the docs and the publish check are left to stable.
+`dart test -p node` needs [Node.js](https://nodejs.org) and runs every test
+that does not need `dart:io`. A second job runs
 [pana](https://pub.dev/packages/pana) - the analysis behind the pub.dev
 score - and fails when a point is lost.
 
