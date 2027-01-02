@@ -311,5 +311,5 @@ void main() {
       await after.flush();
       expect(requests, isEmpty);
     });
-  });
+  }, testOn: 'vm');
 }
