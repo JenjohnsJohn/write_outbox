@@ -89,10 +89,10 @@ void main() {
   final steps = _steps();
   final commands = [for (final step in steps) step.command];
 
-  test('the workflow has the seven one-line steps this file reads', () {
+  test('the workflow has the eight one-line steps this file reads', () {
     final runs = _job('verify').where((line) => line.contains('run:'));
-    expect(runs, hasLength(7));
-    expect(commands, hasLength(7));
+    expect(runs, hasLength(8));
+    expect(commands, hasLength(8));
     expect(commands.first, 'dart pub get');
     expect(commands, contains('dart test'));
   });
@@ -105,7 +105,8 @@ void main() {
     expect(_block('CONTRIBUTING.md', '## Setting up'), commands);
   });
 
-  test('the format, the docs and the publish check run on stable only', () {
+  test('the format, the tests compiled to JavaScript, the docs and the '
+      'publish check run on stable only', () {
     expect(
       [
         for (final step in steps)
@@ -113,6 +114,7 @@ void main() {
       ],
       [
         'dart format --output=none --set-exit-if-changed .',
+        'dart test -p node',
         'dart doc --dry-run',
         'dart pub publish --dry-run',
       ],
