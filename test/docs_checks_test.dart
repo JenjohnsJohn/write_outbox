@@ -11,8 +11,11 @@ import 'package:test/test.dart';
 // workflow cannot be left out of the docs again (`dart pub publish
 // --dry-run` was missing from both).
 //
-// Only one-line `run:` steps of the job `verify` are read. A step written
-// as a block (`run: |`) is not seen and makes the count test below fail.
+// Only one-line `run:` steps are read. A step written as a block
+// (`run: |`) is not seen and makes the count tests below fail.
+//
+// The job `score` (pana) is compared too: CONTRIBUTING shows its two
+// commands with the pinned version, and both files call it the second job.
 
 const _workflow = '.github/workflows/ci.yml';
 
@@ -26,12 +29,24 @@ List<String> _job(String name) {
   return next < 0 ? rest : rest.sublist(0, next);
 }
 
-/// The steps of the job `verify` that run a command: the command and
+/// The names of the jobs, in the workflow's order.
+List<String> _jobNames() {
+  final lines = File(_workflow).readAsLinesSync();
+  final start = lines.indexOf('jobs:');
+  if (start < 0) fail('no "jobs:" in $_workflow');
+  return [
+    for (final line in lines.skip(start + 1))
+      if (RegExp(r'^  [\w-]+:$').hasMatch(line))
+        line.trim().replaceFirst(':', ''),
+  ];
+}
+
+/// The steps of the job [name] that run a command: the command and
 /// whether the step is limited to the stable SDK.
-List<({String command, bool stableOnly})> _steps() {
+List<({String command, bool stableOnly})> _steps([String name = 'verify']) {
   final steps = <({String command, bool stableOnly})>[];
   var stableOnly = false;
-  for (final line in _job('verify')) {
+  for (final line in _job(name)) {
     final text = line.trim();
     if (text.startsWith('- ')) stableOnly = false;
     if (text == "if: matrix.sdk == 'stable'") stableOnly = true;
@@ -43,22 +58,32 @@ List<({String command, bool stableOnly})> _steps() {
   return steps;
 }
 
-/// The lines of the first `sh` block under [heading] in [path].
-List<String> _block(String path, String heading) {
+/// The lines of an `sh` block under [heading] in [path]: the first one,
+/// or the one after [skip] others.
+List<String> _block(String path, String heading, {int skip = 0}) {
   final lines = File(path).readAsLinesSync();
   final start = lines.indexOf(heading);
   if (start < 0) fail('no "$heading" in $path');
-  final open = lines.indexOf('```sh', start);
-  final close = lines.indexOf('```', open);
   final nextHeading = lines.indexWhere(
     (line) => line.startsWith('## '),
     start + 1,
   );
-  if (open < 0 || close < 0 || (nextHeading >= 0 && open > nextHeading)) {
-    fail('no sh block under "$heading" in $path');
+  var from = start;
+  for (var block = 0; ; block++) {
+    final open = lines.indexOf('```sh', from);
+    final close = open < 0 ? -1 : lines.indexOf('```', open);
+    if (open < 0 || close < 0 || (nextHeading >= 0 && open > nextHeading)) {
+      fail('no sh block number ${skip + 1} under "$heading" in $path');
+    }
+    if (block == skip) return lines.sublist(open + 1, close);
+    from = close + 1;
   }
-  return lines.sublist(open + 1, close);
 }
+
+/// The text of [path] with every line end and run of spaces as one space,
+/// so a sentence can be looked for across the lines it is wrapped over.
+String _flat(String path) =>
+    File(path).readAsStringSync().replaceAll(RegExp(r'\s+'), ' ');
 
 void main() {
   final steps = _steps();
@@ -119,5 +144,72 @@ void main() {
       File('CONTRIBUTING.md').readAsStringSync(),
       contains('Dart 3.10 or newer'),
     );
+  });
+
+  group('the job that checks the pub.dev score', () {
+    final score = _steps('score');
+    final scoreCommands = [for (final step in score) step.command];
+
+    test('is the second of two jobs', () {
+      expect(_jobNames(), ['verify', 'score']);
+    });
+
+    test('has two one-line steps: install pana, check the score', () {
+      final runs = _job('score').where((line) => line.contains('run:'));
+      expect(runs, hasLength(2));
+      expect(scoreCommands, hasLength(2));
+      expect(scoreCommands.first, startsWith('dart pub global activate pana '));
+      expect(scoreCommands.last, startsWith('dart pub global run pana '));
+    });
+
+    test('installs one exact version of pana', () {
+      final version = scoreCommands.first.split(' ').last;
+      expect(version, matches(RegExp(r'^\d+\.\d+\.\d+$')));
+    });
+
+    test('fails on the first lost point and looks at this directory', () {
+      final words = scoreCommands.last.split(' ');
+      final option = words.indexOf('--exit-code-threshold');
+      expect(option, greaterThan(0));
+      expect(words[option + 1], '0');
+      expect(words.last, '.');
+    });
+
+    test('runs on stable, once, with no step left to one SDK', () {
+      final lines = _job('score').map((line) => line.trim());
+      expect(lines, contains('sdk: stable'));
+      expect(lines.where((line) => line.startsWith('matrix:')), isEmpty);
+      expect(score.where((step) => step.stableOnly), isEmpty);
+    });
+
+    test('CONTRIBUTING shows its two commands, with the pinned version', () {
+      expect(
+        _block('CONTRIBUTING.md', '## Setting up', skip: 1),
+        scoreCommands,
+      );
+    });
+
+    test('the README shows one list only, the steps of the first job', () {
+      expect(
+        () => _block('README.md', '## Development', skip: 1),
+        throwsA(isA<TestFailure>()),
+      );
+    });
+
+    test('both files call it the second job and link pana', () {
+      const sentence =
+          'A second job runs [pana](https://pub.dev/packages/pana)';
+      expect(_flat('README.md'), contains(sentence));
+      expect(_flat('CONTRIBUTING.md'), contains(sentence));
+    });
+
+    test('the README says where the pana commands are compared', () {
+      expect(
+        _flat('README.md'),
+        contains(
+          'and the pana commands in CONTRIBUTING.md with the second job',
+        ),
+      );
+    });
   });
 }

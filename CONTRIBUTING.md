@@ -54,6 +54,18 @@ whether the package could be published. A second job runs
 [pana](https://pub.dev/packages/pana) and fails when the package would lose
 a point of its pub.dev score.
 
+To see the score before a pull request, with the version of pana CI has
+pinned:
+
+```sh
+dart pub global activate pana 0.23.19
+dart pub global run pana --no-warning --exit-code-threshold 0 .
+```
+
+The second command ends with exit code 0 only when no point is lost.
+`test/docs_checks_test.dart` compares both lists with the workflow, so a
+new pana version is written in the workflow and here in one change.
+
 ## Tests
 
 Every change in behaviour comes with a test that fails without it.

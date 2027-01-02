@@ -833,7 +833,8 @@ score - and fails when a point is lost.
 `dart test` starts the example as well: `test/example_test.dart` reads what
 it prints, line for line, so a change of the example's output is made there
 too. `test/docs_checks_test.dart` compares the list above with the steps in
-`.github/workflows/ci.yml`.
+`.github/workflows/ci.yml`, and the pana commands in CONTRIBUTING.md with
+the second job.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says what fits the package, how the
 tests handle time, and what a pull request needs.
