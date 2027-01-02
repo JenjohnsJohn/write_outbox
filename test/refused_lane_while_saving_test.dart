@@ -280,7 +280,7 @@ void main() {
       final reopened = FileOutboxStore(File('${directory.path}/outbox.jsonl'));
       expect(await reopened.loadAll(), isEmpty);
     });
-  });
+  }, testOn: 'vm');
 }
 
 // Changes wait in a queue and go through in the order they came; a list
