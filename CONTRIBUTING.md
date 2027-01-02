@@ -82,6 +82,9 @@ Every change in behaviour comes with a test that fails without it.
   `InMemoryOutboxStore`. A change to what an entry saves also needs a test
   in `test/outbox_entry_test.dart` that reads a row as the version before
   wrote it: an app that updates the package still has its old file.
+  Calls that overlap a flush are run on `FileOutboxStore` too, in
+  `test/take_back_file_store_test.dart`: there the file is really being
+  written while the flush goes on, and a second store reads it afterwards.
 - **The order within a lane** is the promise most apps rely on. When a change
   touches `flush`, check the order of the sender's calls and not only the
   final state of the store.
