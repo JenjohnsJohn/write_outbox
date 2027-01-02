@@ -1,7 +1,7 @@
 ## 0.10.3
 
-- Fixed: in an app compiled to JavaScript - Flutter web in its default
-  build, or `dart compile js` - `add` without an `id` threw a `RangeError`
+- Fixed: in an app compiled to JavaScript (Flutter web,
+  `dart compile js`) `add` without an `id` threw a `RangeError`
   ("max must be in range 0 < max ≤ 2^32, was 0"). The random part of the
   id was asked for with `nextInt(1 << 32)`, and in JavaScript that shift
   gives 0. An `add` with an `id` of the app's own worked, and Android,
