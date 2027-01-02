@@ -707,5 +707,5 @@ void main() {
       expect(loaded.attempts, 2);
       expect(loaded.expiresAt, isNull);
     });
-  });
+  }, testOn: 'vm');
 }
