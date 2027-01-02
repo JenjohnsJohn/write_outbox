@@ -1,3 +1,20 @@
+## 0.10.3
+
+- Fixed: in an app compiled to JavaScript - Flutter web in its default
+  build, or `dart compile js` - `add` without an `id` threw a `RangeError`
+  ("max must be in range 0 < max ≤ 2^32, was 0"). The random part of the
+  id was asked for with `nextInt(1 << 32)`, and in JavaScript that shift
+  gives 0. An `add` with an `id` of the app's own worked, and Android,
+  iOS, desktop and server apps were not affected: there an `int` has 64
+  bits. The ids look the same as before.
+- CI now runs the tests compiled to JavaScript as well
+  (`dart test -p node`); until now they ran on the Dart VM only, which is
+  why this was not seen. The tests of the file store need `dart:io` and
+  stay on the VM.
+- README, "While a flush runs": a paragraph on what a flush waits for
+  while a write is taken back - the store, not the call - and a corrected
+  sentence before it. The behaviour is the one of 0.10.2.
+
 ## 0.10.2
 
 - Fixed: a write the app took back with `remove` while a flush was busy
